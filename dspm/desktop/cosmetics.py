@@ -15,8 +15,11 @@ from .theme import asset_path
 from .widgets import lbl
 
 _TITLES = {item["code"]: item["name"] for item in SHOP_ITEMS if item["kind"] == "title"}
+_TITLE_COLORS = {"title_tyson": "#ffd472", "title_traveler": "#96e1ff", "title_fisher": "#76e1cc"}
 _FRAMES = ("frame_orbit", "frame_bolt")
-_ART = (*_FRAMES, *BLUEPRINT_BORDERS, *_TITLES)
+# 图稿随安装包发布。新增称号在没有配套图稿时，仍可展示文字。
+_ART = {code: f"cosmetics/{code}.svg" for code in
+        (*_FRAMES, *BLUEPRINT_BORDERS, "title_tyson", "title_traveler", "title_fisher")}
 
 
 def equipped(user: dict | None, kind: str) -> str:
@@ -30,11 +33,11 @@ def _renderer(code: str) -> QSvgRenderer:
     # 服务器返回的任意商品名、文件路径和网址都不能作为 SVG 来源。
     if code not in _ART:
         raise ValueError("未知装扮")
-    return QSvgRenderer(str(asset_path(f"cosmetics/{code}.svg")))
+    return QSvgRenderer(str(asset_path(_ART[code])))
 
 
-def draw_border(painter: QPainter, code: str, rect: QRectF) -> None:
-    if code in BLUEPRINT_BORDERS:
+def draw_border(painter: QPainter, code: object, rect: QRectF) -> None:
+    if isinstance(code, str) and code in BLUEPRINT_BORDERS:
         _renderer(code).render(painter, rect)
 
 
@@ -80,7 +83,7 @@ def profile_name(user: dict) -> ProfileName:
 def emblem(code: str, size: int) -> QPixmap:
     result = QPixmap(size * 2, size * 2)
     result.fill(Qt.transparent)
-    if code in _TITLES:
+    if isinstance(code, str) and code in _TITLES and code in _ART:
         painter = QPainter(result)
         _renderer(code).render(painter, QRectF(result.rect()))
         painter.end()
@@ -97,11 +100,12 @@ def title_badge(user: dict) -> QFrame | None:
     row = QHBoxLayout(badge)
     row.setContentsMargins(0, 0, 0, 0)
     row.setSpacing(4)
-    icon = QLabel()
-    icon.setPixmap(emblem(code, 22))
-    row.addWidget(icon)
+    if code in _ART:
+        icon = QLabel()
+        icon.setPixmap(emblem(code, 22))
+        row.addWidget(icon)
     text = lbl(_TITLES[code])
-    color = {"title_tyson": "#ffd472", "title_traveler": "#96e1ff", "title_fisher": "#76e1cc"}[code]
+    color = _TITLE_COLORS.get(code, "#e8f2ee")
     text.setStyleSheet(f"color: {color}; font-size: 12px; font-weight: 600;")
     row.addWidget(text)
     return badge

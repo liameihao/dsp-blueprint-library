@@ -12,7 +12,8 @@ from PySide6.QtWidgets import (
 
 from .. import permissions
 from .api import ApiError
-from .widgets import ElidedLabel, button, fmt_time, hline, lbl, link_button, literal_text, sponsor_name_html
+from .widgets import (ElidedLabel, button, fmt_time, hline, lbl, link_button, literal_text,
+                      login_label, sponsor_name_html)
 
 
 def _card():
@@ -28,8 +29,14 @@ def _text(value):
     # 纯文本显示举报、申诉和讨论。长串蓝图码不能把对侧陈述挤出窗口。
     label = lbl(value, wrap=True)
     label.setTextInteractionFlags(Qt.TextSelectableByMouse)
-    label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+    policy = label.sizePolicy()
+    policy.setHorizontalPolicy(QSizePolicy.Ignored)
+    label.setSizePolicy(policy)
     return label
+
+
+def _entry_time(item):
+    return item.get("updated_at") or item.get("created_at") or 0
 
 
 class CasePanel(QWidget):
@@ -89,7 +96,8 @@ class CasePanel(QWidget):
             bar.setRange(0, 11)
             bar.setValue(min(count, 11))
             bar.setTextVisible(False)
-            bar.setFixedHeight(7)
+            bar.setStyleSheet("QProgressBar { min-height: 8px; max-height: 8px; border-radius: 4px; }"
+                              "QProgressBar::chunk { border-radius: 4px; background: #63caba; }")
             bar.setMaximumWidth(140)
             bar.setAccessibleName("参评人数进度")
             stats.addWidget(bar, 1)
@@ -98,13 +106,17 @@ class CasePanel(QWidget):
         stats.addWidget(lbl(f"加权票数    成立 {problem}    ·    不成立 {ok}", "h3"))
         body.addLayout(stats)
         if self.voting:
-            timing = f"截止 {fmt_time(case.get('deadline_at'))}    ·    以被举报的原版为准，新版仅供对照"
+            timing = f"截止 {fmt_time(case.get('deadline_at'))}    ·    满 11 人后按加权票数结算，新版仅供对照"
         else:
             closed = case.get("closed_at") or case.get("result_at")
             early = closed and case.get("deadline_at") and closed < case["deadline_at"]
             timing = ("管理员提前结案" if early else "已结案") + "  " + fmt_time(closed)
             if result == "void":
-                timing += "    ·    " + ("加权票数相同" if count and problem == ok else "参评人数不足")
+                minimum = 1 if early else 11
+                if count < minimum:
+                    timing += "    ·    参评人数不足"
+                elif problem == ok:
+                    timing += "    ·    加权票数相同"
         body.addWidget(lbl(timing, "muted", wrap=True))
 
         links = QHBoxLayout()
@@ -139,12 +151,12 @@ class CasePanel(QWidget):
         if not self.member:
             body.addWidget(lbl("游客可查阅案件。使用非游客账号登录后可参与评审和讨论。", "muted", wrap=True))
             if not self.w.user:
-                body.addWidget(button("登录 / 注册", "ghost", self.w.open_login), 0, Qt.AlignLeft)
+                body.addWidget(button(login_label(self.w), "ghost", self.w.open_login), 0, Qt.AlignLeft)
             return card
         if self.uid in (self.case.get("author_id"), self.case.get("reporter_id")):
             body.addWidget(lbl("你是本案当事人，可以在下方补充说明，不能投票。", "muted"))
             return card
-        mine = next((v for v in self.votes if v["user_id"] == self.uid), {})
+        mine = next((v for v in self.votes if v.get("user_id") == self.uid), {})
         note = "每人一票，截止前可以改票。"
         if mine:
             note = "你已投「" + ("举报成立" if mine["vote"] > 0 else "举报不成立") + "」，截止前可以改票。"
@@ -192,7 +204,7 @@ class CasePanel(QWidget):
     def _failed(self, title, error):
         QMessageBox.warning(self, title, literal_text(error.message))
         if error.status in (400, 403, 404):
-            self.changed()
+            self.changed(settled=True)
 
     def _discussion(self):
         card, body = _card()
@@ -255,7 +267,7 @@ class CasePanel(QWidget):
             self.items.addWidget(lbl("暂无讨论。", "muted"))
         if not public_votes:
             notes.addWidget(lbl("还没有人填写公开投票理由。", "muted"))
-        for vote in sorted(public_votes, key=lambda v: v.get("updated_at", 0), reverse=True):
+        for vote in sorted(public_votes, key=_entry_time, reverse=True):
             self._entry(notes, vote, voting_reason=True)
         return card
 
@@ -274,7 +286,7 @@ class CasePanel(QWidget):
         elif item.get("user_id") == self.case.get("author_id"):
             line.addWidget(lbl("作者", "stat"))
         line.addStretch(1)
-        line.addWidget(lbl(fmt_time(item.get("updated_at") or item.get("created_at")), "muted"))
+        line.addWidget(lbl(fmt_time(_entry_time(item)), "muted"))
         layout.addLayout(line)
         layout.addWidget(_text(item["comment" if voting_reason else "text"]))
 

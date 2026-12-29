@@ -54,6 +54,10 @@ class ArbitrationUiTest(unittest.TestCase):
     def actions(self):
         return {b.text(): b for b in self.page.findChildren(QPushButton) if b.isVisible() and b.isEnabled()}
 
+    def reason(self):
+        return next(field for field in self.page.findChildren(QLineEdit)
+                    if field.accessibleName() == "投票理由")
+
     def click(self, name):
         target = self.actions()[name]
         self.page.scroll.ensureWidgetVisible(target)
@@ -83,6 +87,8 @@ class ArbitrationUiTest(unittest.TestCase):
             self.qt.processEvents()
             self.assertNotIn("举报成立", self.actions())
             self.assertEqual("发表讨论" in self.actions(), can_discuss)
+            if user is None:
+                self.assertIn("登录 / 注册", self.actions())
         self.case.update(status="decided", result="ok")
         self.win.user = {"id": 5, "level": 2}
         self.page.open_case(12)
@@ -91,9 +97,61 @@ class ArbitrationUiTest(unittest.TestCase):
             self.assertNotIn(name, self.actions())
         self.win.api.post.assert_not_called()
 
+    def test_remote_guest_sees_the_available_login_action_without_loading_cases(self):
+        self.win.user = None
+        self.win.api.remote = True
+        self.win.api.base = "https://example.invalid"
+        self.win.api.get.reset_mock()
+        for allowed, label in ((False, "登录"), (True, "登录 / 注册")):
+            self.win.api.allow_registration = allowed
+            self.page.refresh()
+            self.qt.processEvents()
+            self.assertEqual({"登录", "登录 / 注册"} & self.actions().keys(), {label})
+            self.assertNotIn("查看被举报的蓝图", self.actions())
+        self.win.api.get.assert_not_called()
+
+    def test_related_filter_ignores_missing_voter_ids_and_null_vote_lists(self):
+        self.other["votes"] = None
+        self.case["votes"] = [{"vote": 1}, {"user_id": 3, "vote": -1, "comment": "我的理由"}]
+        self.page.refresh()
+        self.page.filter.setCurrentText("与我相关")
+        self.qt.processEvents()
+        self.assertEqual(self.page.selector.count(), 1)
+        self.assertEqual(self.page.selector.currentData(), 12)
+        self.assertEqual(self.reason().text(), "我的理由")
+
+    def test_vote_reasons_sort_by_update_then_creation_with_undated_entries_last(self):
+        self.case["votes"] = [
+            {"user_id": 4, "vote": 1, "comment": "无时间", "updated_at": None, "created_at": None},
+            {"user_id": 5, "vote": -1, "comment": "仅创建时间", "updated_at": None, "created_at": 1700000060},
+            {"user_id": 6, "vote": 1, "comment": "最近更新", "updated_at": 1700000120, "created_at": 1700000000},
+        ]
+        self.page.refresh()
+        self.qt.processEvents()
+        self.click("投票理由")
+        expected = ["最近更新", "仅创建时间", "无时间"]
+        labels = [w for w in self.page.findChildren(QLabel) if w.isVisible() and w.text() in expected]
+        self.assertEqual([w.text() for w in sorted(labels, key=lambda w: w.y())], expected)
+
+    def test_void_cases_check_quorum_before_comparing_weights(self):
+        deadline = 1700000000
+        for early, count, cause in ((False, 2, "参评人数不足"), (False, 12, "加权票数相同"),
+                                    (True, 2, "加权票数相同"), (True, 0, "参评人数不足")):
+            with self.subTest(early=early, count=count):
+                self.case.update(status="void", result="void", deadline_at=deadline,
+                                 closed_at=deadline - 1 if early else deadline, juror_count=count,
+                                 problem_weight=count // 2, ok_weight=count // 2)
+                self.page.refresh()
+                self.qt.processEvents()
+                labels = [w.text() for w in self.page.findChildren(QLabel) if w.isVisible()]
+                self.assertIn("流局", labels)
+                self.assertEqual(any("管理员提前结案" in s for s in labels), early)
+                self.assertEqual([reason for reason in ("参评人数不足", "加权票数相同")
+                                  if any(reason in s for s in labels)], [cause])
+
     def test_vote_and_discussion_are_separate_and_drafts_stay_with_one_case(self):
         self.page.findChild(QPlainTextEdit).setPlainText("补充复测说明")
-        self.page.findChild(QLineEdit).setText("已核实")
+        self.reason().setText("已核实")
         self.click("上一案")
         self.assertEqual(self.page.findChild(QPlainTextEdit).toPlainText(), "")
         self.click("下一案")
@@ -108,7 +166,7 @@ class ArbitrationUiTest(unittest.TestCase):
         self.win.user = {"id": 6, "level": 5}
         self.page.open_case(12)
         self.assertEqual(self.page.findChild(QPlainTextEdit).toPlainText(), "")
-        self.assertEqual(self.page.findChild(QLineEdit).text(), "")
+        self.assertEqual(self.reason().text(), "")
 
     def test_retry_reuses_submission_id_and_comment_text_is_plain(self):
         from dspm.desktop.api import ApiError

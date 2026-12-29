@@ -16,7 +16,7 @@ from .api import ApiError
 from .compare import CompareDialog
 from .navigation import ReturnPoint, restore_after_layout
 from .tasks import LatestRequest, run_operation
-from .widgets import ElidedLabel, set_scroll_content, button, chip, fmt_time, lbl
+from .widgets import ElidedLabel, set_scroll_content, button, chip, fmt_time, lbl, login_label
 
 
 class ComparisonBar(QFrame):
@@ -269,7 +269,7 @@ class PersonalPage(QWidget):
         self._waiting = self.history and self.visits.loading
         self._prepare()
         if not self.w.user:
-            self._message("登录后可查看自己的收藏与浏览历史。", "登录 / 注册", self.w.open_login)
+            self._message("登录后可查看自己的收藏与浏览历史。", login_label(self.w), self.w.open_login)
             return
         self.count.setText("正在读取…")
         self.scroll.setEnabled(False)

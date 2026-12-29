@@ -319,9 +319,20 @@ class LinkNavigationTest(unittest.TestCase):
         self.wait()
         self.assertFalse(any(b.text() == "去主页 →" for b in page.findChildren(QPushButton)))
         self.assertEqual((page.kind, page.count.text()), ("", ""))
+        self.assertIs(self.win.stack.currentWidget(), self.win.catalog_page)
+        self.assertEqual(page.back_button.text(), "← 返回我的主页")
         self.click("个人主页")
         self.check_profile(5)
         self.click(self.win.profile_page.back_button)
+        self.assertIs(self.win.stack.currentWidget(), self.win.catalog_page)
+
+    def test_invalidated_connections_refresh_returns_to_catalog(self):
+        self.click("个人主页")
+        self.win.open_connections("followers")
+        self.wait()
+        self.win.connections_page.reset_account()
+        self.win.refresh_current()
+        self.wait()
         self.assertIs(self.win.stack.currentWidget(), self.win.catalog_page)
 
     def test_sponsors_target_each_user(self):

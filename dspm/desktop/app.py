@@ -1,6 +1,6 @@
 """戴森球计划蓝图管理平台 · 桌面程序主窗口。
 
-窗口里内置本地 HTTP 服务（同进程线程），界面用 Qt 原生的，不走浏览器。
+默认在同一进程启动本地 HTTP 服务。指定远程服务器时仅运行 Qt 客户端。
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ import stat
 import time
 import urllib.parse
 import webbrowser
-from html import escape as _html_escape
 from pathlib import Path
 
 from PySide6.QtCore import (
@@ -95,6 +94,7 @@ from .widgets import (
     fmt_time,
     hline,
     lbl,
+    login_label,
     link_button,
     literal_text,
     make_alien_pixmap,
@@ -125,12 +125,6 @@ REMOTE_HELP = {
 def _remote_origin(window) -> str:
     api = getattr(window, "api", None)
     return api.base if getattr(api, "remote", False) is True else ""
-
-
-def _login_label(window) -> str:
-    if _remote_origin(window) and not getattr(window.api, "allow_registration", False):
-        return "登录"
-    return "登录 / 注册"
 
 
 def open_external_url(url: str) -> bool:
@@ -301,7 +295,8 @@ class MainWindow(QMainWindow):
         return self.level_names.get(lvl, permissions.DEFAULT_LEVEL_NAMES.get(lvl, str(lvl)))
 
     def set_user(self, user: dict | None) -> None:
-        if (self.user or {}).get("id") != (user or {}).get("id"):
+        changed = (self.user or {}).get("id") != (user or {}).get("id")
+        if changed:
             self._trail.clear()
             if self.user:
                 if self._admin_window is not None:
@@ -322,6 +317,9 @@ class MainWindow(QMainWindow):
         if user:
             self.needs_setup = False
         self.sidebar.refresh_user()
+        if changed and user and self.current_key == "connections":
+            # 名单属于上一账号，不把该账号的导航状态带到下一账号。
+            self.show_page("catalog")
 
     def handle_user_button(self) -> None:
         if self.user:
@@ -434,7 +432,10 @@ class MainWindow(QMainWindow):
             self.profile_page.refresh()
             return
         if self.current_key == "connections":
-            self.connections_page.refresh()
+            if self.user and self.connections_page.kind in ConnectionsPage.TITLES:
+                self.connections_page.refresh()
+            else:
+                self.show_page("catalog")
             return
         self.show_page(self.current_key)
 
@@ -737,7 +738,7 @@ class Sidebar(QFrame):
             self.uname.set_full_text("未登录")
             self.uname.setToolTip("")
             self.urole.set_full_text("首次使用，请先设置" if self.w.needs_setup else "登录后可订阅和评分")
-            self.user_btn.setText("创建管理员" if self.w.needs_setup else _login_label(self.w))
+            self.user_btn.setText("创建管理员" if self.w.needs_setup else login_label(self.w))
         avatar = make_avatar_pixmap(u or {"display_name": "游"}, 84)
         avatar.setDevicePixelRatio(2)
         self.avatar_lbl.setPixmap(avatar)
@@ -1178,7 +1179,7 @@ class CatalogPage(QWidget):
             self._set_status("请先登录")
             self.stats_lbl.clear()
             self._empty("登录远程蓝图库", "请先核对服务器地址，登录后浏览和订阅蓝图。",
-                        _login_label(self.w), self.w.open_login)
+                        login_label(self.w), self.w.open_login)
             return
         self._set_status("正在加载蓝图…", "busy")
         dyson = self.kind == "dyson_sphere"
@@ -1229,7 +1230,7 @@ class CatalogPage(QWidget):
             elif self.w.needs_setup:
                 self._empty("欢迎使用 DSP 蓝图库", "创建首个管理员账号，开始收藏和分享蓝图。", "创建管理员", self.w.open_login)
             elif not self.w.user:
-                self._empty("蓝图库还没有内容", "登录后可以发布或订阅蓝图。", "登录 / 注册", self.w.open_login)
+                self._empty("蓝图库还没有内容", "登录后可以发布或订阅蓝图。", login_label(self.w), self.w.open_login)
             else:
                 self._empty("蓝图库还没有内容", "从游戏中导出文件或复制蓝图码，发布你的第一张蓝图。",
                             "发布蓝图", lambda: self.w.show_page("submit"))
@@ -2474,7 +2475,7 @@ class SubmitPage(QWidget):
         b.addWidget(s)
         row = QHBoxLayout()
         row.addStretch(1)
-        row.addWidget(button(_login_label(self.w), "primary", lambda: self.w.open_login()))
+        row.addWidget(button(login_label(self.w), "primary", lambda: self.w.open_login()))
         row.addStretch(1)
         b.addLayout(row)
         v.addWidget(box)
@@ -2907,7 +2908,7 @@ class MePage(QWidget):
         v.addStretch(1)
         v.addWidget(lbl("先登录", "h2"), 0, Qt.AlignCenter)
         v.addWidget(lbl("登录后可查看自己的投稿、订阅和反馈。", "muted"), 0, Qt.AlignCenter)
-        v.addWidget(button(_login_label(self.w), "primary", self.w.open_login), 0, Qt.AlignCenter)
+        v.addWidget(button(login_label(self.w), "primary", self.w.open_login), 0, Qt.AlignCenter)
         v.addStretch(1)
 
     # ----- 我的订阅
@@ -3082,7 +3083,9 @@ class MePage(QWidget):
         for key, role in (("reason", "h3"), ("detail", "muted")):
             if report.get(key):
                 text = lbl(report[key], role, wrap=True)
-                text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                policy = text.sizePolicy()
+                policy.setHorizontalPolicy(QSizePolicy.Ignored)
+                text.setSizePolicy(policy)
                 body.addWidget(text)
         actions = QHBoxLayout()
         if report.get("new_blueprint_id"):
@@ -3634,7 +3637,7 @@ class WalletPage(QWidget):
             v.addWidget(lbl("积分商城", "h1"))
             v.addWidget(lbl("登录后可以签到、拿积分换装扮，也可以查看星冕赞助者名单。", "muted"))
             row = QHBoxLayout()
-            row.addWidget(button(_login_label(self.w), "primary", self.w.open_login))
+            row.addWidget(button(login_label(self.w), "primary", self.w.open_login))
             row.addWidget(button("赞助者名单 →", "ghost", self._open_sponsors))
             row.addStretch(1)
             v.addLayout(row)
@@ -3852,6 +3855,12 @@ class ArbitrationPage(QWidget):
             self.reset_account()
             self._account = uid
             self._target = target
+        if _remote_origin(self.w) and not self.w.user:
+            self.reset_account()
+            for control in (self.filter, self.selector, self.prev, self.next):
+                control.setEnabled(False)
+            self._message("请登录远程蓝图库后再查看裁决案件。", login=True)
+            return
         try:
             cases = self.w.api.get("/api/arbitration").get("cases", [])
         except ApiError as exc:
@@ -3881,7 +3890,7 @@ class ArbitrationPage(QWidget):
                 if (mode == 1 and not active) or (mode == 2 and active):
                     continue
                 if mode == 3 and not (uid and (uid in (case.get("author_id"), case.get("reporter_id"))
-                                              or any(v["user_id"] == uid for v in case.get("votes", [])))):
+                                              or any(v.get("user_id") == uid for v in (case.get("votes") or [])))):
                     continue
                 name = case.get("blueprint_title") or case.get("title") or "未命名蓝图"
                 self.selector.addItem(f"#{case['id']}   ·   {name}", case["id"])
@@ -3934,14 +3943,16 @@ class ArbitrationPage(QWidget):
             return
         _save_blueprint_as(self, bp_id, bp, "保存裁决蓝图")
 
-    def _message(self, text: str, retry=False) -> None:
+    def _message(self, text: str, retry=False, *, login=False) -> None:
         host = QWidget()
         column = QVBoxLayout(host)
         column.addStretch()
         message = lbl(text, "muted", wrap=True)
         message.setAlignment(Qt.AlignCenter)
         column.addWidget(message)
-        if retry:
+        if login:
+            column.addWidget(button(login_label(self.w), "primary", self.w.open_login), 0, Qt.AlignCenter)
+        elif retry:
             column.addWidget(button("重新加载", "ghost", self.refresh), 0, Qt.AlignCenter)
         column.addStretch()
         set_scroll_content(self.scroll, host)
@@ -4053,7 +4064,7 @@ class SettingsPage(QWidget):
         al = self._section(column, "账号")
         if not u:
             al.addWidget(lbl("登录后可修改个人资料和密码。", "muted"))
-            al.addWidget(button(_login_label(self.w), "primary", self.w.open_login), 0, Qt.AlignLeft)
+            al.addWidget(button(login_label(self.w), "primary", self.w.open_login), 0, Qt.AlignLeft)
             return
         user_row = QHBoxLayout()
         user_row.addWidget(lbl(f"@{u.get('username', '')} · {self.w.level_name_of(u)}", "muted"))
@@ -4659,7 +4670,7 @@ class AdminPage(QWidget):
                 stt = "已用 · " + (inv.get("used_by_name") or "")
             elif not inv.get("expires_at"):
                 stt = "没用 · 永久"
-            elif inv["expires_at"] < __import__("time").time():
+            elif inv["expires_at"] < time.time():
                 stt = "已过期"
             else:
                 stt = "没用 · 到 " + fmt_date(inv["expires_at"])
@@ -5227,7 +5238,7 @@ class LoginDialog(QDialog):
         super().__init__(window)
         self.w = window
         self.user = None
-        self.setWindowTitle(_login_label(window))
+        self.setWindowTitle(login_label(window))
         self.setModal(True)
         self.setMinimumWidth(460)
 

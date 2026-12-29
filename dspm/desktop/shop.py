@@ -120,7 +120,7 @@ class Wardrobe(QWidget):
         tile.setAccessibleName(f"试穿{item['name']}，{state}")
         return tile
 
-    def _preview(self, item=None):
+    def _preview(self, item):
         for code, tile in self.tiles.items():
             tile.setChecked(item is not None and item["code"] == code)
         preview = _try_on(self.user, item)
@@ -159,7 +159,9 @@ class Wardrobe(QWidget):
             actions.addWidget(lbl(state, "muted"))
             actions.addWidget(lbl(item["name"], "h2"))
             actions.addWidget(self._action(item))
-            actions.addWidget(link_button("结束预览", self._preview))
+            end = link_button("结束预览", lambda: self._preview(None))
+            end.setObjectName("shopEndPreview")
+            actions.addWidget(end)
         else:
             actions.addWidget(lbl("当前装扮", "h2"))
             actions.addWidget(lbl("选择下方商品\n查看佩戴效果", "muted"))

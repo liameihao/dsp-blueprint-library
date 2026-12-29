@@ -51,6 +51,8 @@ class ArbitrationTest(unittest.TestCase):
         self.assertEqual((case["comment_count"], case["juror_count"], case["votes"]), (2, 0, []))
         rows = self.read()["items"]
         self.assertEqual([r["user_name"] for r in rows], ["举报人", "作者"])
+        self.assertTrue(all(type(row["sponsor_active"]) is bool for row in rows))
+        self.assertEqual(rows[0]["user_level"], self.reporter["level"])
         self.assertFalse({"password_hash", "request_id", "points"} & rows[0].keys())
 
     def test_invalid_and_guest_posts_rejected_and_role_rechecked(self):

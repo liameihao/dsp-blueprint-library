@@ -83,6 +83,15 @@ class StoreIntegrityTest(unittest.TestCase):
         self.assertTrue(self.db.get_user_by_session("remote")["claimed_at"])
         self.assertEqual(self.db.active_sync_user_id(), self.reader)
 
+    def test_guest_login_cannot_take_over_active_local_sync(self):
+        self.db.create_session(self.reader, "local", login=True)
+        self.db.update_user(self.owner, level=6)
+        self.db.create_session(self.owner, "guest", login=True, activate=True)
+        self.assertEqual(self.db.active_sync_user_id(), self.reader)
+        with self.db.conn() as c:
+            row = c.execute("SELECT can_sync FROM sessions WHERE token='guest'").fetchone()
+            self.assertEqual(row[0], 0)
+
     def test_remote_login_does_not_reactivate_expired_local_sync(self):
         self.db.create_session(self.reader, "old-local", ttl=-1)
         self.db.set_setting("active_user_id", str(self.reader))

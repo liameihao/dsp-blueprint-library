@@ -1442,7 +1442,8 @@ class Store:
             self._voting_case(c, case_id)
             author = c.execute("SELECT id,username,display_name,level FROM users WHERE id=?",
                                (user_id,)).fetchone()
-            if not author or level_of(dict(author)) == 6:
+            level = level_of(dict(author) if author else None)
+            if level == 6:
                 raise StoreError("请使用非游客账号登录后再参与讨论。")
             text = text.strip()
             if request_id:
@@ -1456,7 +1457,7 @@ class Store:
             cur = c.execute(
                 "INSERT INTO arbitration_comments (case_id,user_id,user_name,user_level,text,request_id,created_at)"
                 " VALUES (?,?,?,?,?,?,?)",
-                (case_id, user_id, author["display_name"] or author["username"], author["level"],
+                (case_id, user_id, author["display_name"] or author["username"], level,
                  text, request_id, _now()))
             return {"id": cur.lastrowid, "created": True}
 
@@ -1474,7 +1475,7 @@ class Store:
                 sql += " AND a.id<?"
                 args.append(before)
             rows = c.execute(sql + " ORDER BY a.id DESC LIMIT 21", args).fetchall()
-            return {"items": [dict(r) for r in rows[:20]],
+            return {"items": [dict(r, sponsor_active=bool(r["sponsor_active"])) for r in rows[:20]],
                     "next_before": rows[19]["id"] if len(rows) > 20 else None}
 
     # ------------------------------------------------------------------- usage

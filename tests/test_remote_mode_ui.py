@@ -60,6 +60,19 @@ class RemoteUiTest(unittest.TestCase):
             self.api.login.assert_called_with("reader", "example", remember=False)
             dlg.deleteLater()
 
+    def test_guest_can_sign_in_from_private_pages_without_open_registration(self):
+        self.api.get.reset_mock()
+        self.win.open_login = Mock()
+        for key in ("arbitration", "personal"):
+            self.win.show_page(key)
+            self.app.processEvents()
+            page = self.win.stack.currentWidget()
+            prompt, = [b for b in page.findChildren(QPushButton) if b.isVisible() and b.text() == "登录"]
+            prompt.click()
+            self.assertFalse(any("注册" in b.text() for b in page.findChildren(QPushButton) if b.isVisible()))
+        self.assertEqual(self.win.open_login.call_count, 2)
+        self.api.get.assert_not_called()
+
     def test_remote_window_cannot_open_local_library_or_install_mod(self):
         from dspm.desktop.loading import fetch_detail
 

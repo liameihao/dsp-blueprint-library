@@ -43,6 +43,7 @@ class ConnectionsPage(QWidget):
         self.request.invalidate()
         self.kind = ""
         self._origin = None
+        self.back_button.setText("← 返回我的主页")
         self.title.clear()
         self.count.clear()
         set_scroll_content(self.scroll, QWidget())

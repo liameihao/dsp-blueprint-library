@@ -14,7 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
     from PySide6.QtCore import Qt
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QScrollArea
+    from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton, QScrollArea
 except ImportError:
     QApplication = None
 
@@ -75,6 +75,8 @@ class CosmeticsUiTest(unittest.TestCase):
 
         self.assertNotEqual(cover("border_aurora"), cover(""))
         self.assertNotEqual(cover("border_gold"), cover("border_aurora"))
+        for invalid in (["border_gold"], {"code": "border_gold"}, 1, "unknown.svg"):
+            self.assertEqual(cover(invalid), cover(""))
         user = {"display_name": "星港 & 云海", "equipped": {"title": "title_traveler",
                                                        "name_effect": "effect_aurora"}}
         badge = title_badge(user)
@@ -84,6 +86,20 @@ class CosmeticsUiTest(unittest.TestCase):
         self.addCleanup(name.deleteLater)
         self.assertEqual(name.accessibleName(), user["display_name"])
         self.assertFalse(name.grab().isNull())
+
+    def test_new_title_without_art_uses_default_color_and_no_external_icon(self):
+        from dspm.desktop import cosmetics
+
+        with patch.dict(cosmetics._TITLES, {"title_new": "星际信使"}), \
+                patch.object(cosmetics, "asset_path") as path:
+            badge = cosmetics.title_badge({"equipped": {"title": "title_new"}})
+            self.addCleanup(badge.deleteLater)
+            text = badge.findChild(QLabel)
+            self.assertEqual(text.text(), "星际信使")
+            self.assertIn("#e8f2ee", text.styleSheet())
+            with self.assertRaises(ValueError):
+                cosmetics._renderer("unknown.svg")
+            path.assert_not_called()
 
     def test_try_on_cancel_buy_equip_and_remove(self):
         from dspm.desktop.app import WalletPage
@@ -115,6 +131,12 @@ class CosmeticsUiTest(unittest.TestCase):
         click("shopPreview_border_gold")
         self.assertEqual(page.findChild(_CardCover).border, "border_gold")
         self.assertFalse(page.findChild(QPushButton, "shopAction_border_gold").isEnabled())
+        click("shopEndPreview")
+        self.assertFalse(page.findChild(_CardCover).border)
+        self.assertFalse(page.findChild(QPushButton, "shopPreview_border_gold").isChecked())
+        self.assertIsNone(page.findChild(QPushButton, "shopAction_border_gold"))
+        self.assertEqual(window.user["equipped"], {})
+        self.assertEqual(window.user["points"], 100)
         click("shopPreview_frame_orbit")
         self.assertFalse(page.findChild(_CardCover).border)
         self.assertEqual(window.user["equipped"], {})

@@ -374,7 +374,8 @@ def exercise(window, uid, people, output, shell_links, checks):
     store.admin_close_arbitration(cid)
     court.open_case(cid)
     ready(court)
-    require(court.cases[cid]["status"] == "void", "One vote cannot meet the quorum")
+    require(court.cases[cid]["status"] == "decided" and court.cases[cid]["result"] == "problem",
+            "Early admin settlement should use the existing weighted vote")
     court.scroll.verticalScrollBar().setValue(0)
     snapshot("07-settled")
 

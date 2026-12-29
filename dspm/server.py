@@ -1,7 +1,7 @@
 """HTTP 服务：静态网页 + JSON API。纯标准库 ThreadingHTTPServer。
 
 页面在 dspm/web/，接口都在 /api/ 下面。本机一体化模式下还有 /api/local/*
-（找蓝图目录、同步订阅、迁移目录）。以后把 --local 关掉，就能当纯线上服务。
+（找蓝图目录、同步订阅、迁移目录）。--remote 仅提供远程桌面 API，由同机 HTTPS 网关转发。
 """
 
 from __future__ import annotations

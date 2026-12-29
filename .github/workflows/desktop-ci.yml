@@ -81,6 +81,10 @@ jobs:
           print("Qt", qVersion(), app.platformName(), app.primaryScreen().devicePixelRatio())
           if app.platformName() != "offscreen":
               raise SystemExit("未加载 Qt 离屏平台")
+      - name: 采集 Windows 界面改前改后对照
+        id: design
+        if: github.event_name == 'push' && github.ref == 'refs/heads/feat/windows-followup'
+        run: python -B tools/windows_design.py --output "${{ runner.temp }}/windows-evidence"
       - name: 全量回归
         run: python -B -m unittest discover -s tests -p "test_*.py" -v
       - name: 150% 缩放下复测界面
@@ -116,7 +120,7 @@ jobs:
           --exe "${{ runner.temp }}/dsp-dist/DSP蓝图库/DSP蓝图库.exe"
           --shell-links
       - name: 保存 Windows 验证记录
-        if: "!cancelled() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure')"
+        if: "!cancelled() && (steps.smoke.outcome == 'success' || steps.smoke.outcome == 'failure' || steps.design.outcome == 'failure')"
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-evidence-${{ github.run_id }}-${{ github.run_attempt }}

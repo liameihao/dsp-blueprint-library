@@ -26,6 +26,13 @@ from ..kinds import kind_label, valid_kind
 from .theme import asset_path
 
 
+def login_label(window) -> str:
+    api = getattr(window, "api", None)
+    if getattr(api, "remote", False) is True and not getattr(api, "allow_registration", False):
+        return "登录"
+    return "登录 / 注册"
+
+
 def polish(w):
     w.style().unpolish(w)
     w.style().polish(w)
