@@ -48,6 +48,7 @@ def check_exe(exe, data_dir):
         $p = Start-Process -FilePath $env:DSPM_SMOKE_EXE -PassThru -ArgumentList @(
             '--data-dir', ('"' + $env:DSPM_SMOKE_DATA + '"'))
         try {
+            $null = $p.Handle  # 保存进程句柄，退出后仍可读取 ExitCode。
             for ($i = 0; $i -lt 120; $i++) {
                 $p.Refresh()
                 if ($p.HasExited) { throw 'App closed before the main window appeared' }
@@ -86,7 +87,8 @@ def check_directory(folder):
         $shell = New-Object -ComObject Shell.Application
         for ($i = 0; $i -lt 25; $i++) {
             foreach ($window in $shell.Windows()) {
-                if ($window.LocationURL -and ([uri]$window.LocationURL).LocalPath.TrimEnd('\') -eq $env:DSPM_SMOKE_DIR) {
+                try { $url = $window.LocationURL } catch { continue }
+                if ($url -and ([uri]$url).LocalPath.TrimEnd('\') -eq $env:DSPM_SMOKE_DIR) {
                     $window.Quit()
                     exit 0
                 }

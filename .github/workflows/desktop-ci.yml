@@ -37,6 +37,7 @@ jobs:
             qt: '6.10.2'
     env:
       PYTHONUTF8: '1'
+      PYTHONFAULTHANDLER: '1'
       PYTHONDONTWRITEBYTECODE: '1'
       QT_QPA_PLATFORM: offscreen
       QT_SCALE_FACTOR: '1'

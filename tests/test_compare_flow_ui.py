@@ -22,6 +22,13 @@ except ImportError:
 class CompareApi(NavigationApi):
     hidden = None
 
+    def get(self, path):
+        if path in {"/api/admin/invites", "/api/admin/users", "/api/admin/reports", "/api/levels"}:
+            return {path.rsplit("/", 1)[1]: []}
+        if path.startswith("/api/blueprints?"):
+            return {"items": [self.blueprint(1)], "total": 1, "page_size": 50}
+        return super().get(path)
+
     def blueprint(self, bid):
         return dict(super().blueprint(bid), kind="mecha" if bid == 3 else "factory",
                     status="hidden" if bid == self.hidden else "published")
@@ -63,11 +70,12 @@ class CompareFlowTest(unittest.TestCase):
         cards = self.win.catalog_page.scroll.widget().findChildren(BlueprintCard)
         self.buttons = {card.bp["id"]: card.findChild(CompareButton) for card in cards}
 
-    def wait_ready(self):
+    def wait_ready(self, admin=None):
         from dspm.desktop.tasks import OperationDialog
 
         deadline = time.monotonic() + 5
         while (self.win.catalog_page.request.loading or self.win.detail_page.request.loading
+               or (admin is not None and admin.bp_request.loading)
                or any(d.running for d in self.win.findChildren(OperationDialog))):
             if time.monotonic() > deadline:
                 self.fail("加载蓝图或读取对比数据超时")
@@ -109,19 +117,20 @@ class CompareFlowTest(unittest.TestCase):
         self.assertTrue(self.buttons[1].isEnabled())
 
     def test_admin_withdrawal_updates_visible_detail_and_selection(self):
-        from dspm.desktop.app import AdminPage, AdminWindow
+        from dspm.desktop.app import AdminWindow
 
         self.buttons[1].click()
         self.win.open_detail(1)
         self.wait_ready()
-        with patch.object(AdminPage, "refresh"):
-            admin = AdminWindow(self.win)
+        # Qt 6.10.2 为页面连接信号时，类上的 MagicMock 会导致进程崩溃。
+        # 使用真实管理页面，只由样例 API 提供测试数据。
+        self.win.user["level"] = 1
+        admin = AdminWindow(self.win)
         self.addCleanup(admin.close)
         page = admin.page
-        tab = page._blueprints_tab()
-        self.addCleanup(tab.deleteLater)
-        page.bp_table.setRowCount(1)
-        page._set_bp_row(0, self.win.api.blueprint(1))
+        page.tabs.setCurrentIndex(page.bp_tab_index)
+        self.wait_ready(page)
+        self.assertEqual(page.bp_table.rowCount(), 1)
         page.bp_table.selectRow(0)
         self.win.api.hidden = 1
         result = {"blueprint": self.win.api.blueprint(1)}
