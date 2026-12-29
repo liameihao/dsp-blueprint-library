@@ -16,6 +16,7 @@ import os
 import sys
 import time
 from pathlib import Path
+from threading import Lock
 
 from .paths import replace_file
 
@@ -25,6 +26,8 @@ REQUEST_NAME = "request.json"
 STATUS_NAME = "status.json"
 
 _apply_dir: Path | None = None
+_request_lock = Lock()
+_last_request_ns = 0
 
 
 def _resource_dll() -> Path | None:
@@ -161,12 +164,16 @@ def status_path() -> Path:
 
 def write_apply_request(code: str, name: str = "") -> str:
     """把一条“请把这个蓝图应用到当前戴森球”的请求交给插件。返回本次 ts。"""
+    global _last_request_ns
     d = apply_dir()
     d.mkdir(parents=True, exist_ok=True)
-    ts = str(time.time_ns())
-    request = json.dumps({"code": code, "ts": ts, "name": name}, ensure_ascii=False)
-    replace_file(d / REQUEST_NAME, request.encode("utf-8"))
-    return ts
+    # 插件按 ts 去重。Windows 时钟可能连续返回相同值，回拨时也要区分本进程的请求。
+    with _request_lock:
+        _last_request_ns = max(time.time_ns(), _last_request_ns + 1)
+        ts = str(_last_request_ns)
+        request = json.dumps({"code": code, "ts": ts, "name": name}, ensure_ascii=False)
+        replace_file(d / REQUEST_NAME, request.encode("utf-8"))
+        return ts
 
 
 def read_apply_status() -> dict | None:
