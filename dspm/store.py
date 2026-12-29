@@ -18,7 +18,7 @@ from typing import Any
 
 from . import personal
 from .kinds import kind_label
-from .nicknames import NicknameError, nickname
+from .profiles import NicknameError, nickname
 from .permissions import can_edit_blueprint, is_admin, level_of
 from .product_data import GROUP_ORDER, PRODUCT_TO_GROUP
 

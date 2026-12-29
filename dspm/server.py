@@ -38,6 +38,7 @@ from .migrate import (
     migrate_with_undo,
     undo_last_migration,
 )
+from .profiles import bilibili_uid
 from .store import InsufficientPoints, Store, StoreError, VersionConflict
 from .tagging import DEFAULT_TAG_VIEWS, infer_final_product
 
@@ -415,9 +416,9 @@ def api_account_profile(app: App, req: dict):
     if "bio" in b:
         fields["bio"] = str(b.get("bio") or "").strip()[:300]
     if "bilibili_uid" in b:
-        buid = str(b.get("bilibili_uid") or "").strip()
-        if buid and not re.fullmatch(r"\d{1,15}", buid):
-            raise ApiError(400, "B 站 UID 只能填纯数字（只要 UID，别的地址不让写）。")
+        buid = bilibili_uid(b["bilibili_uid"])
+        if buid is None:
+            raise ApiError(400, "B 站 UID 须为 1～15 位正整数，留空可清除。")
         fields["bilibili_uid"] = buid
     if fields:
         try:

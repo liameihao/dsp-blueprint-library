@@ -12,7 +12,7 @@ from pathlib import Path
 from . import __version__, auth, paths, sync
 from .config import DEFAULT_PORT, get_data_dir
 from .migrate import MigrationError, migrate_with_undo
-from .nicknames import DEFAULT_HINT, MAX_NICKNAME
+from .profiles import DEFAULT_HINT, MAX_NICKNAME
 from .server import USERNAME_RE, serve
 from .store import Store, StoreError
 

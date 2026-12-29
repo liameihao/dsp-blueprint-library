@@ -184,6 +184,18 @@ class FeatureV06Test(unittest.TestCase):
         s, j = c.call("GET", "/api/sponsors?q=v06")
         self.assertEqual(j["total"], 0)
 
+    def test_bilibili_uid_matches_profile_link(self):
+        client, uid = self._user("v06主页")
+        path = "/api/account/profile"
+        status, result = client.call("POST", path, {"bilibili_uid": " ００１２３ "})
+        self.assertEqual(status, 200)
+        self.assertEqual(result["user"]["bilibili_uid"], "123")
+        for value in (0, "０００", "1" * 16, "1/2", "https://example.invalid"):
+            with self.subTest(value=value):
+                self.assertEqual(client.call("POST", path, {"bilibili_uid": value})[0], 400)
+        self.assertEqual(client.call("GET", f"/api/users/{uid}")[1]["user"]["bilibili_uid"], "123")
+        self.assertEqual(client.call("POST", path, {"bilibili_uid": ""})[1]["user"]["bilibili_uid"], "")
+
     def test_03_profile_preview_and_my_edit(self):
         c, uid = self._user("v06资料")
         s, j = c.call("POST", "/api/account/profile", {"bio": "戴森球爱好者", "bilibili_uid": "12345"})

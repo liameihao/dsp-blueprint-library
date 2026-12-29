@@ -100,7 +100,8 @@ class NicknameUiTest(unittest.TestCase):
         self.win.user["display_name"] = "这是一个原有的长昵称"
         edit = QLineEdit(self.win.user["display_name"])
         self.win.api.post.return_value = {"user": self.win.user}
-        page._save_profile(edit, QLineEdit("签名"))
+        self.win.user["bilibili_uid"] = "000"
+        page._save_profile(edit, QLineEdit("签名"), QLineEdit("000"))
         self.win.api.post.assert_called_once_with("/api/account/profile", {"bio": "签名"})
         edit.setText("a" * 9)
         with patch.object(QMessageBox, "warning") as warn:

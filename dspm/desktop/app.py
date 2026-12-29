@@ -67,7 +67,7 @@ from ..bpcheck import DYSON_PREFIX, MAX_TEXT_BYTES, PREFIX
 from ..config import load_local_config
 from ..kinds import KIND_EXT, kind_label
 from ..input_items import INPUT_EXTRA_ICONS, INPUT_GROUP_ORDER, INPUT_GROUPS
-from ..nicknames import DEFAULT_HINT, MAX_NICKNAME, NicknameError, nickname
+from ..profiles import DEFAULT_HINT, MAX_NICKNAME, NicknameError, bilibili_uid, nickname
 from ..paths import replace_file
 from ..product_data import GROUP_ORDER, PRODUCT_GROUPS
 from ..product_icons import PRODUCT_ICON_FILES
@@ -3380,9 +3380,8 @@ class ProfilePage(QWidget):
         info.addWidget(lbl(" · ".join(badges), "muted"))
         if u.get("bio"):
             info.addWidget(lbl(u["bio"], "muted", wrap=True))
-        buid = str(u.get("bilibili_uid") or "").strip()
-        if buid.isdecimal() and len(buid) <= 15 and int(buid) > 0:
-            buid = str(int(buid))
+        buid = bilibili_uid(u.get("bilibili_uid"))
+        if buid:
             url = "https://space.bilibili.com/" + buid
             br = QHBoxLayout()
             br.addWidget(link_button(f"B站主页：space.bilibili.com/{buid} ↗",
@@ -4190,7 +4189,7 @@ class SettingsPage(QWidget):
                                  lambda: self._save_profile(disp, bio, buid)))
             row.addStretch(1)
             al.addLayout(row)
-            al.addWidget(lbl("B 站只认 UID 纯数字，主页链接自动生成；别的地址写不进去。", "muted"))
+            al.addWidget(lbl("填写 1～15 位正整数 UID 后自动生成 B 站主页链接，留空可清除。", "muted"))
             al.addWidget(link_button("我的个人主页 →",
                                      lambda: self.w.open_profile(int(u["id"]))))
             al.addWidget(lbl("勾选「记住登录状态」后，本机最多保留 30 天。切换账号请先点左下角「退出登录」。", "muted"))
@@ -4275,7 +4274,7 @@ class SettingsPage(QWidget):
             body = {"display_name": name} if name != current else {}
             if bio is not None:
                 body["bio"] = bio.text().strip()
-            if buid is not None:
+            if buid is not None and buid.text().strip() != (user.get("bilibili_uid") or ""):
                 body["bilibili_uid"] = buid.text().strip()
             r = self.w.api.post("/api/account/profile", body)
         except NicknameError as exc:
