@@ -1,23 +1,25 @@
 """扫描蓝图目录，生成索引。
 
-只解析外层头部，不解压数据体，所以几千张图几秒钟跑完。
+只解析外层头部，不解压数据体。默认核对指纹，打包时可推迟到复制前核对。
 指纹用 MD5F 算整段内容（不含尾部校验），同一张图改名重传指纹不变。
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
+import re
 import sys
 import urllib.parse
 from dataclasses import asdict, dataclass, field
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if not __package__:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from dspbp.md5f import md5f  # noqa: E402
-
-PREFIX = "BLUEPRINT:"
+from dspbp.codec import PREFIX, read_blueprint_bytes
+from dspbp.md5f import md5f
+from dspm.paths import replace_file
 
 
 @dataclass
@@ -55,10 +57,10 @@ class Entry:
 
 def scan_one(path: str, root: str, need_hash: bool = True) -> Entry | None:
     try:
-        size = os.path.getsize(path)
-        with open(path, encoding="utf-8", errors="ignore") as f:
-            text = f.read()
-    except OSError:
+        payload = read_blueprint_bytes(path)
+        size = len(payload)
+        text = payload.decode("utf-8-sig")
+    except (OSError, ValueError):
         return None
     if not text.startswith(PREFIX):
         return None
@@ -66,9 +68,14 @@ def scan_one(path: str, root: str, need_hash: bool = True) -> Entry | None:
     try:
         first = text.index('"', len(PREFIX))
         last = len(text) - 33
-        if text[last] != '"':
+        if last <= first or text[last] != '"':
             return None
-        parts = text[len(PREFIX):first].rstrip(",").split(",")
+        fingerprint = text[last + 1:].upper()
+        if not re.fullmatch("[0-9A-F]{32}", fingerprint):
+            return None
+        if need_hash and md5f(text[:last].encode("utf-8")).upper() != fingerprint:
+            return None
+        parts = text[len(PREFIX):first].split(",", 15)
         if len(parts) < 11:
             return None
         entry = Entry(
@@ -92,13 +99,15 @@ def scan_one(path: str, root: str, need_hash: bool = True) -> Entry | None:
             entry.custom_version = urllib.parse.unquote(parts[12]).strip() if len(parts) > 12 else ""
             entry.long_desc = urllib.parse.unquote(parts[14]) if len(parts) > 14 else ""
         # 尾部的校验值就是内容指纹：同样内容算出来一定一样，改一个字就变
-        entry.fingerprint = text[last + 1:]
+        entry.fingerprint = fingerprint
         return entry
     except (ValueError, IndexError):
         return None
 
 
 def scan(root: str, need_hash: bool = True) -> list[Entry]:
+    if not os.path.isdir(root):
+        raise FileNotFoundError(f"蓝图目录不存在或不可用：{root}")
     out: list[Entry] = []
     for dirpath, _dirs, files in os.walk(root):
         for fn in files:
@@ -114,15 +123,21 @@ def main(argv: list[str]) -> int:
     root = argv[1] if len(argv) > 1 else r"H:\DSP BP\Dyson Sphere Program\Blueprint"
     dst = argv[2] if len(argv) > 2 else os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "index.json")
-    entries = scan(root)
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    payload = {
-        "root": root,
-        "count": len(entries),
-        "items": [asdict(e) for e in entries],
-    }
-    with open(dst, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=1)
+    try:
+        entries = scan(root)
+        target = Path(dst)
+        if target.exists() and any(target.samefile(entry.path) for entry in entries):
+            raise ValueError("索引文件不能覆盖蓝图原件。")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "root": root,
+            "count": len(entries),
+            "items": [asdict(e) for e in entries],
+        }
+        replace_file(target, json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"生成索引失败：{exc}", file=sys.stderr)
+        return 1
     print(f"扫描 {len(entries)} 张蓝图 -> {dst}")
 
     import collections

@@ -23,8 +23,11 @@ LEVELS = tuple(DEFAULT_LEVEL_NAMES)
 def level_of(user: dict | None) -> int:
     if not user:
         return 6
+    raw = user.get("level")
+    if type(raw) not in (int, str):
+        return 5
     try:
-        n = int(user.get("level") or 5)
+        n = int(raw)
     except (TypeError, ValueError):
         n = 5
     return n if n in DEFAULT_LEVEL_NAMES else 5
@@ -33,6 +36,14 @@ def level_of(user: dict | None) -> int:
 def is_admin(user: dict | None) -> bool:
     """1(天尊) / 2(管理员) 才能进管理端。"""
     return bool(user) and level_of(user) <= 2
+
+
+def can_edit_blueprint(user: dict | None, bp: dict) -> bool:
+    """署名仅用于展示，业务操作只认已绑定的账号。"""
+    if not user or not bp or level_of(user) == 6:
+        return False
+    uid = user.get("id")
+    return is_admin(user) or (uid is not None and uid in (bp.get("author_id"), bp.get("uploader_id")))
 
 
 def is_top(user: dict | None) -> bool:

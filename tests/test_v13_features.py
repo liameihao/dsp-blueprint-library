@@ -115,10 +115,11 @@ class FeatureV13Test(unittest.TestCase):
         self.assertEqual(j["blueprint"]["per_minute"], 0.0)
 
     def test_03_rate_unit_conversion_helpers(self):
-        from dspm.desktop.app import rate_display_value, rate_text, rate_to_min
+        from dspm.rates import rate_display_value, rate_text, rate_to_min
 
         self.assertEqual(rate_text(120, "min"), "120 /分")
         self.assertEqual(rate_text(120, "sec"), "2 /秒")
+        self.assertEqual(rate_text(60.000001, "min"), "60.000001 /分")
         self.assertEqual(rate_display_value(120, "sec"), 2.0)
         self.assertEqual(rate_to_min(2, "sec"), 120.0)
 

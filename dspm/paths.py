@@ -10,11 +10,14 @@
 
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
-import sys
+import stat
 import subprocess
+import sys
+import tempfile
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -32,20 +35,11 @@ def _windows_documents_dir() -> Path | None:
     """问 Windows 的“文档”到底在哪。拿不到返回 None。"""
     try:
         import ctypes
-        from ctypes import wintypes
+        from uuid import UUID
 
-        class GUID(ctypes.Structure):
-            _fields_ = [
-                ("Data1", wintypes.DWORD),
-                ("Data2", wintypes.WORD),
-                ("Data3", wintypes.WORD),
-                ("Data4", ctypes.c_ubyte * 8),
-            ]
-
-        folder_id = GUID(
-            0xF1B32785, 0x6FBA, 0x4FCF,
-            (ctypes.c_ubyte * 8)(0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91),
-        )
+        # FOLDERID_Documents，遵守用户的文档目录重定向。
+        folder_id = (ctypes.c_ubyte * 16).from_buffer_copy(
+            UUID("FDD39AD0-238F-46AF-ADB4-6C85480369C7").bytes_le)
         out = ctypes.c_wchar_p()
         hr = ctypes.windll.shell32.SHGetKnownFolderPath(
             ctypes.byref(folder_id), 0, None, ctypes.byref(out))
@@ -84,24 +78,38 @@ def documents_dir() -> Path:
 # path.txt
 # --------------------------------------------------------------------------- #
 
-def _read_text(path: Path) -> str | None:
-    """先 UTF-8（带 BOM 也行），不行再 GBK。"""
+def _read_text(path: Path, *, strict: bool = False) -> str | None:
+    """旧工具还可能写无 BOM 的 UTF-16。盘符和路径分隔符可用来区分字节序。"""
     try:
         raw = path.read_bytes()
-    except OSError:
+    except FileNotFoundError:
         return None
-    for encoding in ("utf-8-sig", "utf-16", "gbk"):
+    except OSError:
+        if strict:
+            raise
+        return None
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings = ("utf-16",)
+    elif b"\x00" in raw[:2]:
+        encodings = ("utf-16-be" if raw.startswith(b"\x00") else "utf-16-le",)
+    else:
+        encodings = ("utf-8-sig", "gbk")
+    for encoding in encodings:
         try:
-            return raw.decode(encoding)
+            text = raw.decode(encoding)
+            if "\x00" not in text:
+                return text
         except (UnicodeDecodeError, LookupError):
             continue
-    return raw.decode("utf-8", errors="replace")
+    if strict:
+        raise OSError(f"无法识别游戏路径配置的编码：{path}")
+    return None
 
 
-def read_path_txt(game_dir: str | os.PathLike) -> str | None:
+def read_path_txt(game_dir: str | os.PathLike, *, strict: bool = False) -> str | None:
     """读 Configs\\path.txt 的覆盖目录。没文件或空内容返回 None。"""
     path = Path(game_dir) / "Configs" / "path.txt"
-    text = _read_text(path)
+    text = _read_text(path, strict=strict)
     if text is None:
         return None
     text = text.strip().strip("\ufeff").strip()
@@ -112,6 +120,16 @@ def read_path_txt(game_dir: str | os.PathLike) -> str | None:
 
 def path_txt_path(game_dir: str | os.PathLike) -> Path:
     return Path(game_dir) / "Configs" / "path.txt"
+
+
+def is_link_or_junction(path: Path) -> bool:
+    """兼容没有 Path.is_junction() 的 Windows Python，保留普通云文件。"""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return (stat.S_ISLNK(info.st_mode)
+            or getattr(info, "st_reparse_tag", 0) == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", None))
 
 
 # --------------------------------------------------------------------------- #
@@ -141,6 +159,7 @@ def resolve_blueprint_dir(
     *,
     documents_root: str | os.PathLike | None = None,
     manual_blueprint_dir: str | os.PathLike | None = None,
+    strict: bool = False,
 ) -> BlueprintLocation:
     """按游戏自己的规则算出生效的蓝图目录。
 
@@ -158,13 +177,16 @@ def resolve_blueprint_dir(
             data_root=str(data_root),
             blueprint_dir=str(bp),
             source="manual",
+            override_raw=(read_path_txt(game) or "") if game else "",
             exists=bp.is_dir(),
             data_root_exists=data_root.is_dir(),
         )
 
-    override = read_path_txt(game) if game else None
+    override = read_path_txt(game, strict=strict) if game else None
     if override:
         docs_root = Path(override)
+        if strict and not docs_root.is_absolute():
+            raise OSError(f"游戏 path.txt 未指定本机可用的绝对路径：{override}")
         data_root = docs_root / GAME_DIR_NAME
         source = "path.txt"
         # 少数迁移工具会把 path.txt 直接写成数据目录本身（…\Dyson Sphere Program）
@@ -192,24 +214,80 @@ def resolve_blueprint_dir(
     )
 
 
-def backup_and_write_path_txt(game_dir: str | os.PathLike, value: str | None) -> str | None:
-    """备份旧 path.txt，然后写新值；value=None 表示清空（回到默认路径）。
+def publish_new_file(temporary: Path, destination: Path) -> None:
+    """同卷发布完整文件，拒绝覆盖同名文件。临时文件由调用方负责清理。"""
+    if os.name == "nt":
+        temporary.rename(destination)  # Windows 上同名文件会导致 rename 失败。
+        return
+    try:
+        temporary.chmod(0o600)
+        os.link(temporary, destination)
+        return
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS, errno.EPERM, errno.EXDEV):
+            raise
+    # FAT/exFAT 等不支持硬链接。独占创建空文件占位，再将完整临时文件同卷改名。
+    with destination.open("xb") as marker:
+        reserved = os.fstat(marker.fileno())
 
-    返回备份文件路径（没有旧文件时返回 None）。
-    """
-    p = path_txt_path(game_dir)
+    def still_reserved():
+        try:
+            current = destination.lstat()
+        except FileNotFoundError:
+            return False
+        return current.st_size == 0 and os.path.samestat(reserved, current)
+
+    if not still_reserved():
+        raise FileExistsError(f"目标文件已发生变化：{destination}")
+    try:
+        temporary.replace(destination)
+    except OSError:
+        if still_reserved():
+            destination.unlink()
+        raise
+
+
+def replace_file(path: Path, content: bytes | None, *, overwrite: bool = True) -> None:
+    """使用同目录唯一临时文件写入。None 表示恢复到原本无文件的状态。"""
+    if content is None:
+        path.unlink(missing_ok=True)
+        return
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
+        tmp = Path(f.name)
+    try:
+        tmp.write_bytes(content)
+        if overwrite:
+            os.replace(tmp, path)
+        else:
+            publish_new_file(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def backup_path_file(p: Path) -> str | None:
+    """把配置的原始字节保存在同一目录。"""
     p.parent.mkdir(parents=True, exist_ok=True)
     backup: str | None = None
     if p.exists():
         stamp = __import__("time").strftime("%Y%m%d-%H%M%S")
-        b = p.with_name(f"{p.name}.bak-{stamp}")
-        n = 1
-        while b.exists():
-            b = p.with_name(f"{p.name}.bak-{stamp}-{n}")
-            n += 1
-        b.write_bytes(p.read_bytes())
-        backup = str(b)
-    p.write_text("" if not value else str(value), encoding="utf-8")
+        content = p.read_bytes()
+        n = 0
+        while True:
+            b = p.with_name(f"{p.name}.bak-{stamp}" + (f"-{n}" if n else ""))
+            try:
+                replace_file(b, content, overwrite=False)
+                backup = str(b)
+                break
+            except FileExistsError:
+                n += 1
+    return backup
+
+
+def backup_and_write_path_txt(game_dir: str | os.PathLike, value: str | None) -> str | None:
+    """备份旧 path.txt 后写新值，None 表示清空。"""
+    p = path_txt_path(game_dir)
+    backup = backup_path_file(p)
+    replace_file(p, (value or "").encode("utf-8"))
     return backup
 
 
@@ -303,18 +381,19 @@ def find_game_dir() -> Path | None:
     return None
 
 
-def is_game_running() -> bool:
-    """游戏进程在不在。只在任务管理器里看进程名，不动游戏。"""
+def is_game_running(*, strict: bool = False) -> bool:
+    """只查询进程名。迁移时须区分未运行与查询失败。"""
     if sys.platform != "win32":
         return False
     try:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         out = subprocess.run(
             ["tasklist", "/FI", f"IMAGENAME eq {GAME_EXE}", "/NH"],
-            capture_output=True, text=True, errors="ignore", timeout=10,
+            capture_output=True, text=True, errors="ignore", timeout=10, check=True,
             creationflags=flags,
         )
         return GAME_EXE.lower() in (out.stdout or "").lower()
-    except Exception:
-        # 查不了就别瞎拦；让调用方自己决定
+    except (OSError, subprocess.SubprocessError) as exc:
+        if strict:
+            raise OSError(f"无法确认游戏是否已退出，请检查进程查询权限：{exc}") from exc
         return False

@@ -11,9 +11,10 @@ from pathlib import Path
 
 from . import __version__, auth, paths, sync
 from .config import DEFAULT_PORT, get_data_dir
-from .migrate import MigrationError, migrate_blueprint_dir
-from .server import serve
-from .store import Store
+from .migrate import MigrationError, migrate_with_undo
+from .profiles import DEFAULT_HINT, MAX_NICKNAME
+from .server import USERNAME_RE, serve
+from .store import Store, StoreError
 
 
 def _store(args) -> Store:
@@ -21,10 +22,17 @@ def _store(args) -> Store:
 
 
 def cmd_serve(args) -> int:
-    serve(get_data_dir(args.data_dir), host=args.host, port=args.port,
-          local_enabled=not args.no_local, auto_sync=not args.no_sync,
-          sync_interval=args.sync_interval, open_browser=args.open,
-          web_enabled=bool(args.web_ui))
+    try:
+        if args.remote and not args.data_dir:
+            raise ValueError("请用 --data-dir 明确指定服务端库，避免共享本机桌面库。")
+        serve(get_data_dir(args.data_dir), host=args.host, port=args.port,
+              local_enabled=not args.no_local, auto_sync=not args.no_sync,
+              sync_interval=args.sync_interval, open_browser=args.open,
+              web_enabled=bool(args.web_ui), remote=args.remote,
+              allow_registration=args.allow_registration)
+    except (ValueError, OSError) as exc:
+        print(f"服务启动失败：{exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -35,12 +43,17 @@ def cmd_desktop(args) -> int:
         argv += ["--data-dir", args.data_dir]
     if args.port:
         argv += ["--port", str(args.port)]
+    if args.server is not None:
+        argv += ["--server", args.server]
     return desktop_main(argv)
 
 
 def cmd_init_admin(args) -> int:
     store = _store(args)
     username = args.username or input("管理员用户名: ").strip()
+    if not USERNAME_RE.fullmatch(username):
+        print("用户名要 2~24 个字，只能用中文、字母、数字、_ 和 -。")
+        return 2
     password = args.password or getpass.getpass("密码（至少 6 位）: ")
     if len(password) < 6:
         print("密码至少 6 位。")
@@ -48,8 +61,14 @@ def cmd_init_admin(args) -> int:
     if store.get_user_by_username(username):
         print(f"已经有人叫 {username} 了。")
         return 2
-    uid = store.create_user(username, auth.hash_password(password),
-                            args.display_name or username, role="admin")
+    first = store.count_users() == 0
+    try:
+        uid = store.create_user(username, auth.hash_password(password),
+                                args.display_name or "", role="admin",
+                                level=1 if first else 2, require_empty=first)
+    except StoreError as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
     print(f"管理员建好了：{username}（id={uid}）")
     print("现在可以：python -m dspm.cli invite 生成邀请码，然后 serve")
     return 0
@@ -80,9 +99,13 @@ def cmd_sync(args) -> int:
     if not u:
         print(f"没这个人：{args.username}")
         return 2
-    rep = sync.sync_subscriptions(store, u["id"], data_dir=get_data_dir(args.data_dir))
+    try:
+        rep = sync.sync_subscriptions(store, u["id"], data_dir=get_data_dir(args.data_dir))
+    except OSError as exc:
+        print(f"同步失败：{exc}", file=sys.stderr)
+        return 1
     print(json.dumps(rep, ensure_ascii=False, indent=1))
-    return 0
+    return 1 if rep.get("missing_source") or rep.get("errors") else 0
 
 
 def cmd_migrate(args) -> int:
@@ -93,18 +116,11 @@ def cmd_migrate(args) -> int:
         print("没找到游戏目录，用 --game-dir 指定。")
         return 2
     try:
-        rep = migrate_blueprint_dir(game, args.to, manual_blueprint_dir=loc.get("manual_blueprint_dir") or None,
-                                    ignore_running_game=args.ignore_running)
+        rep = migrate_with_undo(game, args.to, d, ignore_running_game=args.ignore_running)
     except MigrationError as exc:
         print("迁移没成：" + str(exc))
         return 1
     print(json.dumps(rep.__dict__, ensure_ascii=False, indent=1))
-    # 迁移成功后清掉手动蓝图目录设置
-    from .config import load_local_config, save_local_config
-    cfg = load_local_config(d)
-    if cfg.get("manual_blueprint_dir"):
-        cfg["manual_blueprint_dir"] = ""
-        save_local_config(d, cfg)
     return 0
 
 
@@ -119,10 +135,17 @@ def cmd_import_dir(args) -> int:
     """把一个文件夹里的蓝图批量导入。默认记第一个管理员为作者。"""
     from .importer import import_directory
 
+    if not Path(args.dir).is_dir():
+        print(f"导入目录不存在或不可用：{args.dir}", file=sys.stderr)
+        return 2
     data_dir = get_data_dir(args.data_dir)
     store = Store(data_dir / "dspm.db")
-    author = store.get_user_by_username(args.author) if args.author else None
-    if author is None:
+    if args.author is not None:
+        author = store.get_user_by_username(args.author)
+        if author is None:
+            print(f"找不到指定作者：{args.author}", file=sys.stderr)
+            return 2
+    else:
         admins = [u for u in store.list_users() if u.get("role") == "admin"]
         author = admins[0] if admins else None
     if author is None:
@@ -135,7 +158,7 @@ def cmd_import_dir(args) -> int:
         progress=lambda i, n, k: print(f"  … {i}/{n}，已入库 {k}", flush=True),
     )
     print(json.dumps(report, ensure_ascii=False, indent=1))
-    return 0 if report["invalid"] == 0 else 0
+    return 1 if report["invalid"] else 0
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -144,25 +167,29 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd")
 
     sp = sub.add_parser("serve", help="起 HTTP 服务 + 网页")
-    sp.add_argument("--host", default="127.0.0.1")
+    sp.add_argument("--host", default="127.0.0.1", help="监听地址，非回环地址自动关闭本机功能及后台同步")
     sp.add_argument("--port", type=int, default=DEFAULT_PORT)
     sp.add_argument("--data-dir", default=None)
     sp.add_argument("--open", action="store_true", help="起来后自动开浏览器")
     sp.add_argument("--no-local", action="store_true", help="关掉本机功能（纯服务端模式）")
     sp.add_argument("--no-sync", action="store_true", help="关掉后台自动同步")
     sp.add_argument("--web-ui", action="store_true", help="调试用：恢复旧网页界面（已退役）")
+    sp.add_argument("--remote", action="store_true", help="远程桌面 API，仅供本机 HTTPS 网关转发，需指定 --data-dir")
+    sp.add_argument("--allow-registration", action="store_true", help="允许远程客户端自行注册账号")
     sp.add_argument("--sync-interval", type=float, default=20.0)
     sp.set_defaults(func=cmd_serve)
 
     sp = sub.add_parser("desktop", help="打开桌面程序（推荐的用法）")
     sp.add_argument("--data-dir", default=None)
-    sp.add_argument("--port", type=int, default=0)
+    target = sp.add_mutually_exclusive_group()
+    target.add_argument("--port", type=int, default=0, help="本地服务端口")
+    target.add_argument("--server", help="只连接指定的 HTTPS 远程服务，回环测试可用 HTTP")
     sp.set_defaults(func=cmd_desktop)
 
     sp = sub.add_parser("init-admin", help="建一个管理员")
     sp.add_argument("--username")
     sp.add_argument("--password")
-    sp.add_argument("--display-name")
+    sp.add_argument("--display-name", help=f"昵称，最多 {MAX_NICKNAME} 个字符。{DEFAULT_HINT}。")
     sp.add_argument("--data-dir", default=None)
     sp.set_defaults(func=cmd_init_admin)
 

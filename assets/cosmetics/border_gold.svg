@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="132" viewBox="0 0 320 132" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="ingot" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#f49c42"/><stop offset=".11" stop-color="#fff6c3"/>
+      <stop offset=".24" stop-color="#c0682f"/><stop offset=".44" stop-color="#ffcf61"/>
+      <stop offset=".5" stop-color="#fffabc"/><stop offset=".56" stop-color="#ffb740"/>
+      <stop offset=".76" stop-color="#a74519"/><stop offset=".89" stop-color="#ffea92"/>
+      <stop offset="1" stop-color="#fa9742"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#ffed9a"/><stop offset=".28" stop-color="#883216"/>
+      <stop offset=".55" stop-color="#ff9762"/><stop offset=".75" stop-color="#a54619"/>
+      <stop offset="1" stop-color="#ffc264"/>
+    </linearGradient>
+    <radialGradient id="forge" cx=".5" cy=".43" r=".56">
+      <stop stop-color="#fffde8"/><stop offset=".32" stop-color="#ffe067"/>
+      <stop offset=".61" stop-color="#ff6a0d"/><stop offset="1" stop-color="#721415"/>
+    </radialGradient>
+  </defs>
+  <path d="M2 14 14 2 H306 L318 14 V130 H2z" fill="none" stroke="#3c1712" stroke-width="4"/>
+  <path d="M3 13 14 3 H306 L317 13 V129 H3z" fill="none" stroke="url(#ingot)" stroke-width="3"/>
+  <path d="M8 16 18 7 H118 L130 14 H190 L202 7 H302 L312 16 V114 L302 125 H18 L8 114z"
+        fill="none" stroke="#ffb452" stroke-opacity=".8"/>
+  <!-- Inlaid central reactor and layered vanes. -->
+  <path d="M62 2 89 9 123 9 131 16 145 16 160 27 175 16 189 16 197 9 231 9 258 2z" fill="#5a1c0f"/>
+  <path d="M62 2 97 7 128 7 135 14 151 14 141 2z M258 2 223 7 192 7 185 14 169 14 179 2z"
+        fill="url(#ingot)"/>
+  <path d="M119 3 141 12 150 12 142 5z M201 3 179 12 170 12 178 5z" fill="#ff792d"/>
+  <path d="M140 2 180 2 166 20 160 24 154 20z" fill="url(#edge)"/>
+  <path d="M149 5 171 5 167 15 160 21 153 15z" fill="url(#forge)" stroke="#fff599"/>
+  <path d="M160 7 164 12 160 16 156 12z" fill="#fffaad"/>
+  <!-- Side heat vents, folded metal corners and bottom rails. -->
+  <path d="M1 19 16 1 33 1 12 10 7 26 2 42z M319 19 304 1 287 1 308 10 313 26 318 42z
+           M1 104 8 114 16 123 48 132 H1z M319 104 312 114 304 123 272 132 H319z"
+        fill="url(#edge)"/>
+  <path d="M1 42 10 51 10 80 1 96z M319 42 310 51 310 80 319 96z" fill="#452123"/>
+  <path d="M2 42 11 52 6 73 3 86z M318 42 309 52 314 73 317 86z M36 131 66 124 132 124 144 130z
+           M284 131 254 124 188 124 176 130z" fill="url(#ingot)"/>
+  <path d="M4 47 8 53 4 74z M316 47 312 53 316 74z M3 115 14 128 4 128z M317 115 306 128 316 128z"
+        fill="#fff2a2"/>
+  <path d="M137 131 150 123 160 117 170 123 183 131z" fill="url(#edge)"/>
+  <path d="M152 130 160 121 168 130z" fill="url(#forge)"/>
+</svg>

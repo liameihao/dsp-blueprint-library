@@ -7,9 +7,12 @@ import os
 import sys
 from pathlib import Path
 
+from .paths import replace_file
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = PROJECT_ROOT / "data"
 DEFAULT_PORT = 8765
+LOCAL_CONFIG_FILE = "local.json"
 
 
 def _default_data_dir() -> Path:
@@ -28,18 +31,33 @@ def get_data_dir(explicit: str | os.PathLike | None = None) -> Path:
     return _default_data_dir()
 
 
-def load_local_config(data_dir: str | os.PathLike) -> dict:
-    p = Path(data_dir) / "local.json"
+def _validate_local_config(data: dict, *, absolute: bool = False) -> None:
+    if not isinstance(data, dict):
+        raise ValueError("本机设置格式不正确。")
+    for key in ("game_dir", "manual_blueprint_dir"):
+        value = data.get(key)
+        if value is not None and (not isinstance(value, str) or "\x00" in value):
+            raise ValueError(f"本机设置中的 {key} 路径格式不正确。")
+        if absolute and value and not Path(value).is_absolute():
+            raise ValueError(f"本机设置中的 {key} 需要绝对路径。")
+
+
+def load_local_config(data_dir: str | os.PathLike, *, strict: bool = False) -> dict:
+    p = Path(data_dir) / LOCAL_CONFIG_FILE
     try:
-        data = json.loads(p.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except Exception:
+        data = json.loads(p.read_text(encoding="utf-8-sig"))
+        _validate_local_config(data)
+        return data
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError):
+        if strict:
+            raise
         return {}
 
 
 def save_local_config(data_dir: str | os.PathLike, cfg: dict) -> None:
-    p = Path(data_dir) / "local.json"
+    _validate_local_config(cfg, absolute=True)
+    p = Path(data_dir) / LOCAL_CONFIG_FILE
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, p)
+    replace_file(p, json.dumps(cfg, ensure_ascii=False, indent=1).encode("utf-8"))

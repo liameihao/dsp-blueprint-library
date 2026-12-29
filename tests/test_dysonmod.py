@@ -36,6 +36,19 @@ class DysonModTest(unittest.TestCase):
                 # 重复装（覆盖）没问题
                 dysonmod.install_plugin(game)
 
+    def test_requests_stay_distinct_when_clock_repeats_or_moves_backwards(self):
+        with tempfile.TemporaryDirectory() as td:
+            dysonmod.set_apply_dir(Path(td) / "dyson_apply")
+            self.addCleanup(dysonmod.set_apply_dir, None)
+            with mock.patch.object(dysonmod, "time") as clock:
+                clock.time_ns.side_effect = [123, 123, 122]
+                ids = [dysonmod.write_apply_request(str(i)) for i in range(3)]
+            self.assertTrue(all(token.isdecimal() for token in ids))
+            self.assertLess(int(ids[0]), int(ids[1]))
+            self.assertLess(int(ids[1]), int(ids[2]))
+            request = json.loads(dysonmod.request_path().read_text(encoding="utf-8"))
+            self.assertEqual((request["code"], request["ts"]), ("2", ids[-1]))
+
     def test_request_and_status(self):
         with tempfile.TemporaryDirectory() as td:
             dysonmod.set_apply_dir(Path(td) / "dyson_apply")

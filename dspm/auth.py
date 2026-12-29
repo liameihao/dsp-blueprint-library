@@ -11,6 +11,8 @@ import time
 _PBKDF2_ITERATIONS = 200_000
 _ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"  # 去掉 I O 0 1，省得看错
 TOKEN_TTL = 30 * 24 * 3600
+REMOTE_TTL = 12 * 3600
+REMOTE_SESSION_PREFIX = "remote:"
 
 
 def hash_password(password: str) -> str:
@@ -33,6 +35,11 @@ def verify_password(password: str, stored: str) -> bool:
 
 def new_session_token() -> str:
     return secrets.token_urlsafe(32)
+
+
+def remote_session_key(token: str) -> str:
+    """数据库只保存远程凭据的摘要，和旧版 Cookie 分开查找。"""
+    return REMOTE_SESSION_PREFIX + hashlib.sha256(token.encode("ascii")).hexdigest()
 
 
 def new_invite_code() -> str:

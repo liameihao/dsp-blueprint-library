@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="132" viewBox="0 0 320 132" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="ice" x1="0" y1="0" x2="1" y2=".12">
+      <stop stop-color="#be93ff"/><stop offset=".19" stop-color="#7acfff"/>
+      <stop offset=".47" stop-color="#58ffdb"/><stop offset=".55" stop-color="#e4fffb"/>
+      <stop offset=".8" stop-color="#48bfec"/><stop offset="1" stop-color="#ba80ff"/>
+    </linearGradient>
+    <linearGradient id="curtain" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#43ffdf" stop-opacity=".55"/>
+      <stop offset=".58" stop-color="#2293c5" stop-opacity=".25"/>
+      <stop offset="1" stop-color="#27389f" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="facet" x1="0" y1="0" x2=".68" y2="1">
+      <stop stop-color="#f7ffff"/><stop offset=".34" stop-color="#8cfff2"/>
+      <stop offset=".6" stop-color="#46abc7"/><stop offset="1" stop-color="#803cc7"/>
+    </linearGradient>
+  </defs>
+  <path d="M2 13 Q2 2 13 2 H307 Q318 2 318 13 V130 H2z"
+        fill="none" stroke="#092939" stroke-width="4"/>
+  <path d="M3 21 Q3 3 21 3 H299 Q317 3 317 21 V129 H3z"
+        fill="none" stroke="url(#ice)" stroke-width="2.5"/>
+  <path d="M10 8 Q67 -3 104 17 T178 9 Q204 -5 236 7 L311 5 V32
+           Q260 25 219 34 T115 29 Q70 9 10 35z" fill="url(#curtain)"/>
+  <path d="M22 6 C78 24 108 -4 153 11 C207 28 224 0 300 6 C237 5 196 34 153 13 C112 2 83 30 22 6"
+        fill="url(#ice)" opacity=".72"/>
+  <path d="M9 124 Q69 118 128 126 L160 119 192 126 Q246 117 311 124 L315 130 H5z"
+        fill="#124c66"/>
+  <path d="M0 42 9 55 5 65 12 73 2 96z M320 42 311 55 315 65 308 73 318 96z M1 132 13 117 52 131z
+           M319 132 307 117 268 131z M4 15 19 2 46 2 17 8z M316 15 301 2 274 2 303 8z"
+        fill="url(#facet)"/>
+  <path d="M4 52 6 66 3 84 10 72 5 65z M316 52 314 66 317 84 310 72 315 65z
+           M2 131 13 117 15 125 35 130 13 128z M318 131 307 117 305 125 285 130 307 128z"
+        fill="#abfff8"/>
+  <path d="M94 129 143 124 160 113 177 124 226 129 160 131z" fill="url(#ice)"/>
+  <path d="M146 125 160 116 174 125 160 131z" fill="#205259"/>
+  <path d="M151 125 160 117 170 125 160 129z" fill="url(#facet)"/>
+  <path d="M157 123 160 117 163 123 160 127z M208 7 l2 5 5 2-5 2-2 5-2-5-5-2 5-2z
+           M94 8 l1 4 4 1-4 1-1 4-1-4-4-1 4-1z" fill="#eefffb"/>
+</svg>

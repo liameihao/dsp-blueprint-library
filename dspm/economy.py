@@ -21,7 +21,7 @@ PLATFORM_CUT_PERCENT = 5
 RATING_EXP = {5: 60, 4: 30, 3: 8, 2: -20, 1: -60, 0: -60}
 SUB_EXP = 15
 
-# 积分商城：先用文字/emoji 图标；以后换真图
+# 保留旧版客户端的 icon 字段，桌面版以商品 code 选择随包附带的矢量装扮。
 SHOP_ITEMS = [
     {"code": "title_tyson", "kind": "title", "name": "戴森球大亨", "price": 200,
      "description": "个人主页/评论里的金色头衔", "icon": "🏆"},
@@ -40,6 +40,8 @@ SHOP_ITEMS = [
     {"code": "border_gold", "kind": "blueprint_border", "name": "熔金蓝图框", "price": 120,
      "description": "蓝图卡片用金色边框", "icon": "🟨"},
 ]
+
+BLUEPRINT_BORDERS = tuple(item["code"] for item in SHOP_ITEMS if item["kind"] == "blueprint_border")
 
 
 def author_experience(subs: int, star_counts: dict[int, int] | None = None) -> int:
