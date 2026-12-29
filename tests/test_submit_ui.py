@@ -113,10 +113,10 @@ class SubmitPageTest(unittest.TestCase):
             self.assertEqual(dialog.values()["kind"], kind)
 
     def test_autosave_recovers_partial_recipe_and_form_after_restart(self):
-        from PySide6.QtTest import QTest
+        from PySide6.QtTest import QSignalSpy
 
         self.page.refresh()
-        self.page._draft.timer.setInterval(20)
+        saved = QSignalSpy(self.page._draft.timer.timeout)
         title = self.field(QLineEdit, "标题")
         for char in "生产线":
             title.insert(char)
@@ -130,8 +130,9 @@ class SubmitPageTest(unittest.TestCase):
         editor.outputs.rows[0].choice.set_value("铁块")
         editor.unit.setCurrentIndex(1)
         self.assertFalse(self.page._draft.path.exists())
-        QTest.qWait(80)
-        self.assertTrue(self.page._draft.path.is_file())
+        # 使用真实保存间隔，等待计时器发出信号，避免负载高时固定等待过早结束。
+        self.assertTrue(saved.wait(5000), "草稿自动保存计时器未触发")
+        self.assertTrue(self.page._draft.path.is_file(), self.page._draft.status.text())
         self.page = self.ui.SubmitPage(self.window)
         self.addCleanup(self.page.deleteLater)
         self.page.refresh()
