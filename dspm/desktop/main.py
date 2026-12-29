@@ -1,23 +1,27 @@
-"""桌面程序入口：起本地服务 → 开 Qt 窗口。"""
+"""桌面程序入口。默认启动本地服务，指定 --server 时只连接远程 API。"""
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sqlite3
 import sys
 import threading
 import traceback
 from pathlib import Path
+from types import SimpleNamespace
 
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from .. import auth, dysonmod
 from ..config import get_data_dir
+from ..paths import is_link_or_junction
 from ..server import create_server
-from .api import ApiClient
+from .api import ApiClient, ApiError, normalize_server_url
 from .app import MainWindow
 from .library import check_library
 from .theme import apply_theme
+from .widgets import literal_text
 
 
 def main(argv=None) -> int:
@@ -37,7 +41,9 @@ def main(argv=None) -> int:
 def _main(argv=None) -> int:
     parser = argparse.ArgumentParser(prog="dspm-desktop", description="戴森球计划蓝图管理平台 · 桌面版")
     parser.add_argument("--data-dir", default=None)
-    parser.add_argument("--port", type=int, default=0, help="本地服务端口，默认自动选空闲端口")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--port", type=int, default=0, help="本地服务端口，默认自动选空闲端口")
+    target.add_argument("--server", help="只连接指定的 HTTPS 远程服务，回环测试可用 HTTP")
     args = parser.parse_args(argv)
 
     data_dir = get_data_dir(args.data_dir)
@@ -45,6 +51,13 @@ def _main(argv=None) -> int:
     app.setApplicationName("DSP蓝图库")
     app.setApplicationDisplayName("戴森球计划蓝图管理平台")
     apply_theme(app)
+
+    if args.server is not None:
+        try:
+            return _run_remote(app, data_dir, args.server)
+        except (ApiError, OSError, ValueError) as exc:
+            QMessageBox.warning(None, "无法打开远程蓝图库", literal_text(str(exc)))
+            return 1
 
     previous = None
     while True:
@@ -64,6 +77,33 @@ def _main(argv=None) -> int:
         if next_data_dir is None:
             return status
         previous, data_dir = data_dir, next_data_dir
+
+
+def remote_data_dir(root: Path, base: str) -> Path:
+    """同一来源的不同账号仍由 SubmissionDraft 按用户编号分开保存。"""
+    name = hashlib.sha256(normalize_server_url(base).encode("ascii")).hexdigest()[:32]
+    parent = root.resolve() / "remote"
+    profile = parent / name
+    for path in (parent, profile, profile / "drafts"):
+        if is_link_or_junction(path):
+            raise ValueError("远程配置目录不能使用链接或目录联接。")
+    profile.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return profile
+
+
+def _run_remote(app, root: Path, base: str) -> int:
+    api = ApiClient(base, remote=True)
+    try:
+        # 先确认服务类型，连接失败不能退回本机库或显示登录表单。
+        api.me(timeout=10)
+        backend = SimpleNamespace(local_enabled=False, remote=True, stop=api.close)
+        win = MainWindow(api, backend, remote_data_dir(root, api.base))
+        win.show()
+        status = app.exec()
+        win.deleteLater()
+        return status
+    finally:
+        api.close()
 
 
 def _run_library(app, data_dir: Path, port: int) -> tuple[int, Path | None]:

@@ -307,7 +307,8 @@ class PersonalPage(QWidget):
             self.recording.show()
             self.clear_button.show()
             if data["history_enabled"]:
-                self.note.setText(f"只记录主动打开的详情，保留最近 {data['history_limit']} 张不同蓝图。重复浏览会置顶。")
+                where = "记录保存在服务器。" if getattr(self.w.api, "remote", False) is True else ""
+                self.note.setText(f"{where}只记录主动打开的详情，保留最近 {data['history_limit']} 张不同蓝图。重复浏览会置顶。")
             else:
                 self.note.setText("已暂停记录。已有历史仍可查看、逐条移除或清空。")
         else:

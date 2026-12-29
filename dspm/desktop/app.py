@@ -19,6 +19,7 @@ from PySide6.QtCore import (
     QEasingCurve,
     QEvent,
     QIODevice,
+    QPoint,
     QPropertyAnimation,
     QSize,
     QSignalBlocker,
@@ -75,13 +76,14 @@ from ..rates import rate_text
 from ..sync import safe_file_name, target_path, update_local_settings
 from .api import ApiError
 from .connections import ConnectionsPage
+from .equivalent import EquivalentEdit
 from .library import LibraryPanel
 from .loading import ProfileTab, fetch_catalog, fetch_detail, fetch_profile
 from .navigation import ReturnPoint, restore_after_layout
 from .tasks import LatestRequest, OperationDialog, run_operation
 from .personal import CompareButton, ComparisonBar, PersonalPage, set_favorite
 from .production import ProductionEditor
-from .theme import asset_path, make_icon
+from .theme import asset_path, make_icon, reduced_motion
 from .widgets import (
     BlueprintCard,
     ElidedLabel,
@@ -101,6 +103,7 @@ from .widgets import (
     make_gear_pixmap,
     make_sweat_bean_pixmap,
     make_white_icon,
+    polish,
     sponsor_name_html,
 )
 
@@ -110,6 +113,24 @@ KIND_HELP = {
     "dyson_sphere": "原版游戏：点「复制蓝图码」，进戴森球面板粘贴。\n更快：点「在游戏里应用」——装了 DSPM 一键应用插件（第一次点按钮会帮你装，装完重启游戏）后，程序把码发给游戏。戴森球面板（Y）开着，就用面板里选中的那颗球；没开面板，就用当前星系的球。单层壳要先在戴森球面板点选目标层级。",
     "mecha": "订阅后 .mecha 会放进 Customize\\Mecha\\（文件名带 [订阅] 前缀）。\n游戏里按 C → 装甲自定义 → 左侧选择 → 加载。",
 }
+
+
+REMOTE_HELP = {
+    "factory": "点「复制蓝图码」，进入游戏的蓝图界面粘贴。也可以另存文件后手动导入。",
+    "dyson_sphere": "点「复制蓝图码」，进入游戏的戴森球面板粘贴。单层壳需要先选择目标层级。",
+    "mecha": "将 .mecha 文件另存到游戏的 Customize\\Mecha\\ 目录，再进入装甲自定义界面加载。",
+}
+
+
+def _remote_origin(window) -> str:
+    api = getattr(window, "api", None)
+    return api.base if getattr(api, "remote", False) is True else ""
+
+
+def _login_label(window) -> str:
+    if _remote_origin(window) and not getattr(window.api, "allow_registration", False):
+        return "登录"
+    return "登录 / 注册"
 
 
 def open_external_url(url: str) -> bool:
@@ -156,7 +177,14 @@ class MainWindow(QMainWindow):
         cfg = load_local_config(self.data_dir)
         self.unit_pref = cfg.get("unit_pref") if cfg.get("unit_pref") in ("min", "sec") else "min"
 
-        self.setWindowTitle("DSP 蓝图库 · 戴森球计划蓝图管理平台 · 测试版")
+        origin = _remote_origin(self)
+        self.setWindowTitle("DSP 蓝图库 · 戴森球计划蓝图管理平台 · 测试版" + (f" · {origin}" if origin else ""))
+        if origin:
+            server = lbl("远程库  " + origin, "muted")
+            server.setObjectName("remoteOrigin")
+            server.setMaximumWidth(450)
+            server.setToolTip(literal_text(origin))
+            self.statusBar().addPermanentWidget(server)
         self.resize(1400, 900)
         self.setMinimumSize(1120, 720)
 
@@ -205,7 +233,8 @@ class MainWindow(QMainWindow):
         self.announcement = QTimer(self)
         self.announcement.setSingleShot(True)
         self.announcement.timeout.connect(self._maybe_update_announcement)
-        self.announcement.start(1400)
+        if not origin:
+            self.announcement.start(1400)
 
     # ----- 账号状态
 
@@ -220,7 +249,7 @@ class MainWindow(QMainWindow):
         try:
             me = self.api.me()
             self.user = me.get("user")
-            self.needs_setup = bool(me.get("needs_setup"))
+            self.needs_setup = not _remote_origin(self) and bool(me.get("needs_setup"))
         except ApiError as exc:
             self.user = None
             self.statusBar().showMessage(str(exc))
@@ -284,6 +313,7 @@ class MainWindow(QMainWindow):
             self.profile_page.reset_account()
             self.connections_page.reset_account()
             self.personal_page.reset_account()
+            self.arbitration_page.reset_account()
             self.comparison.clear()
             self.detail_page.reset_account()
             self._set_back_label(self.detail_page)
@@ -378,6 +408,8 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "出错了", exc.message)
 
     def open_library(self, path: Path) -> None:
+        if _remote_origin(self):
+            return
         self.next_data_dir = path
         if not self.close():
             self.next_data_dir = None
@@ -536,29 +568,29 @@ class Sidebar(QFrame):
         self.setFixedWidth(204)
 
         v = QVBoxLayout(self)
-        v.setContentsMargins(16, 20, 16, 14)
-        v.setSpacing(5)
+        v.setContentsMargins(14, 18, 14, 12)
+        v.setSpacing(4)
 
         brand = QHBoxLayout()
-        brand.setSpacing(9)
+        brand.setSpacing(10)
         logo = QLabel()
+        logo.setFixedSize(40, 40)
+        logo.setAlignment(Qt.AlignCenter)
         _lp = QPixmap(str(asset_path("brand/dsp-logo.png")))
         if _lp.isNull():
-            _lp = make_icon(40).pixmap(40, 40)
-        logo.setPixmap(_lp.scaled(40, 40, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            _lp = make_icon(80).pixmap(80, 80)
+        _lp = _lp.scaled(80, 80, Qt.KeepAspectRatio, Qt.SmoothTransformation)
+        _lp.setDevicePixelRatio(2)
+        logo.setPixmap(_lp)
         brand.addWidget(logo)
         tv = QVBoxLayout()
         tv.setSpacing(0)
-        t = QLabel("DSP 蓝图库")
-        t.setStyleSheet("font-size: 16px; font-weight: 700;")
-        s = QLabel("戴森球计划")
-        s.setStyleSheet("font-size: 11px; color: #91aebb; letter-spacing: 2px;")
-        tv.addWidget(t)
-        tv.addWidget(s)
+        tv.addWidget(lbl("DSP 蓝图库", "brand"))
+        tv.addWidget(lbl("戴森球计划", "brandGame"))
         brand.addLayout(tv)
         brand.addStretch(1)
         v.addLayout(brand)
-        v.addSpacing(10)
+        v.addSpacing(8)
 
         self.nav_buttons: dict[str, QPushButton] = {}
         nav_icons = {"catalog": "dsp-icon-40.png", "submit": "factory-40-icon.png",
@@ -568,7 +600,7 @@ class Sidebar(QFrame):
                           ("arbitration", "裁决庭 · 测试"), ("wallet", "积分商城"), ("settings", "设置")):
             if key in ("catalog", "arbitration", "settings"):
                 if key != "catalog":
-                    v.addSpacing(9)
+                    v.addSpacing(8)
                 v.addWidget(lbl({"catalog": "蓝图库", "arbitration": "社区",
                                  "settings": "系统"}[key], "navGroup"))
             b = QPushButton(text)
@@ -603,20 +635,17 @@ class Sidebar(QFrame):
         v.addWidget(hline())
         v.addSpacing(8)
         identity = QHBoxLayout()
-        identity.setSpacing(10)
+        identity.setSpacing(8)
         identity.addWidget(self.avatar_lbl)
         account = QVBoxLayout()
         account.setSpacing(2)
         self.uname = ElidedLabel("未登录")
-        self.uname.setStyleSheet("font-size: 14px; font-weight: 600;")
+        self.uname.setObjectName("sidebarName")
         self.sponsor_badge = lbl("✦ 星冕赞助者")
-        self.sponsor_badge.setStyleSheet(
-            "font-size: 11px; font-weight: 700; color: #f4dfa5; background: #2f2817;"
-            "border-radius: 4px; padding: 1px 6px;")
+        self.sponsor_badge.setObjectName("sidebarSponsor")
         self.sponsor_badge.hide()
-        self.urole = lbl("注册后能订阅、打分")
-        self.urole.setStyleSheet("font-size: 11px; color: #9bb2be;")
-        self.urole.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.urole = ElidedLabel("注册后能订阅、打分")
+        self.urole.setObjectName("sidebarRole")
         account.addWidget(self.uname)
         account.addWidget(self.sponsor_badge, 0, Qt.AlignLeft)
         account.addWidget(self.urole)
@@ -626,21 +655,73 @@ class Sidebar(QFrame):
         self.user_btn.setProperty("variant", "ghost")
         self.user_btn.setCursor(Qt.PointingHandCursor)
         self.user_btn.clicked.connect(self.w.handle_user_button)
-        v.addSpacing(5)
+        v.addSpacing(4)
         v.addWidget(self.user_btn)
 
         vv = QLabel(f"v{__version__} · 桌面版")
-        vv.setStyleSheet("font-size: 11px; color: #839da9;")
+        vv.setObjectName("sidebarVersion")
         vv.setAlignment(Qt.AlignCenter)
         v.addWidget(vv)
 
+        self._active_button = None
+        self._marker = QFrame(self)
+        self._marker.setObjectName("navMarker")
+        self._marker.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._marker.setFixedSize(4, 20)
+        self._marker.hide()
+        self._motion = QPropertyAnimation(self._marker, b"pos", self)
+        self._motion.setDuration(120)
+        self._motion.setEasingCurve(QEasingCurve.OutCubic)
+        for b in self.nav_buttons.values():
+            b.setFocusPolicy(Qt.StrongFocus)
+            b.installEventFilter(self)
+
+    def eventFilter(self, obj, event):
+        if obj is self._active_button and event.type() in (QEvent.Move, QEvent.Resize, QEvent.Show):
+            self._position_marker(animate=False)
+        if event.type() == QEvent.KeyPress and event.modifiers() in (Qt.NoModifier, Qt.KeypadModifier):
+            key = event.key()
+            if key in (Qt.Key_Return, Qt.Key_Enter):
+                if not event.isAutoRepeat():
+                    obj.click()
+                return True
+            if key in (Qt.Key_Up, Qt.Key_Down, Qt.Key_Home, Qt.Key_End):
+                items = [b for b in self.nav_buttons.values() if b.isVisible() and b.isEnabled()]
+                if obj in items:
+                    index = items.index(obj)
+                    dest = {Qt.Key_Up: index - 1, Qt.Key_Down: index + 1,
+                            Qt.Key_Home: 0, Qt.Key_End: len(items) - 1}[key]
+                    items[dest % len(items)].setFocus(Qt.TabFocusReason)
+                    return True
+        return super().eventFilter(obj, event)
+
+    def _position_marker(self, *, animate: bool) -> None:
+        self._motion.stop()
+        target = self._active_button
+        if target is None or not target.isVisible():
+            self._marker.hide()
+            return
+        pos = target.pos() + QPoint(3, (target.height() - self._marker.height()) // 2)
+        if animate and self._marker.isVisible() and self._marker.pos() != pos and not reduced_motion():
+            self._motion.setStartValue(self._marker.pos())
+            self._motion.setEndValue(pos)
+            self._motion.start()
+        else:
+            self._marker.move(pos)
+        self._marker.show()
+        self._marker.raise_()
+
     def set_active(self, key: str) -> None:
+        self._active_button = self.nav_buttons.get(key)
         for k, b in self.nav_buttons.items():
-            b.setProperty("active", k == key)
-            b.style().unpolish(b)
-            b.style().polish(b)
+            active = k == key
+            if b.property("active") != active:
+                b.setProperty("active", active)
+                b.setAccessibleDescription("当前页面" if active else "")
+                polish(b).update()
         admin = permissions.is_admin(self.w.user)
         self.admin_btn.setVisible(bool(admin))
+        self._position_marker(animate=True)
 
     def refresh_user(self) -> None:
         u = self.w.user
@@ -649,15 +730,17 @@ class Sidebar(QFrame):
             name = u.get("display_name") or u.get("username") or ""
             self.uname.set_full_text(name)
             role = self.w.level_name_of(u)
-            self.urole.setText(role)
+            self.urole.set_full_text(role)
             self.uname.setToolTip(literal_text(f"{name} · @{u.get('username', '')}"))
             self.user_btn.setText("退出登录")
         else:
             self.uname.set_full_text("未登录")
             self.uname.setToolTip("")
-            self.urole.setText("首次使用，请先设置" if self.w.needs_setup else "登录后可订阅和评分")
-            self.user_btn.setText("创建管理员" if self.w.needs_setup else "登录 / 注册")
-        self.avatar_lbl.setPixmap(make_avatar_pixmap(u or {"display_name": "游"}, 42))
+            self.urole.set_full_text("首次使用，请先设置" if self.w.needs_setup else "登录后可订阅和评分")
+            self.user_btn.setText("创建管理员" if self.w.needs_setup else _login_label(self.w))
+        avatar = make_avatar_pixmap(u or {"display_name": "游"}, 84)
+        avatar.setDevicePixelRatio(2)
+        self.avatar_lbl.setPixmap(avatar)
         admin = permissions.is_admin(u)
         self.admin_btn.setVisible(bool(admin))
 
@@ -838,6 +921,49 @@ class _CatalogFilters(QWidget):
         return super().event(event)
 
 
+class _CatalogSearch(QLineEdit):
+    """空闲时显示本机查找快捷键，输入或窗口过窄时让出空间。"""
+
+    def __init__(self):
+        super().__init__()
+        self.setObjectName("catalogSearch")
+        self.setPlaceholderText("搜索蓝图、作者、标签或产物")
+        self.setAccessibleName(self.placeholderText())
+        self.setClearButtonEnabled(True)
+        self.setMinimumWidth(270)
+        self.setMaximumWidth(410)
+        shortcut = QKeySequence(QKeySequence.StandardKey.Find).toString(QKeySequence.NativeText)
+        self.setToolTip(f"{self.placeholderText()}  ·  {shortcut}")
+        self._hint = QLabel(shortcut, self)
+        self._hint.setObjectName("searchShortcut")
+        self._hint.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self.textChanged.connect(self._place_hint)
+
+    def setText(self, text):
+        super().setText(text)
+        if self.signalsBlocked():  # 组合预设会在阻止信号时填入关键词
+            self._place_hint()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._place_hint()
+
+    def focusInEvent(self, event):
+        super().focusInEvent(event)
+        self._hint.hide()
+
+    def focusOutEvent(self, event):
+        super().focusOutEvent(event)
+        self._place_hint()
+
+    def _place_hint(self):
+        hint = self._hint
+        hint.adjustSize()
+        room = self.width() - self.fontMetrics().horizontalAdvance(self.placeholderText())
+        hint.move(self.width() - hint.width() - 10, (self.height() - hint.height()) // 2)
+        hint.setVisible(not self.text() and not self.hasFocus() and room >= hint.width() + 42)
+
+
 class CatalogPage(QWidget):
     def __init__(self, window: MainWindow):
         super().__init__()
@@ -851,6 +977,7 @@ class CatalogPage(QWidget):
         self.tag = ""
         self.without_tag = ""
         self.product = ""
+        self.dyson_equivalent = ""
         self.active_view_id: int | None = None
         self.views: list[dict] = []
 
@@ -865,20 +992,17 @@ class CatalogPage(QWidget):
         v.setSpacing(12)
 
         top = QHBoxLayout()
+        top.setSpacing(10)
         heading = QVBoxLayout()
         heading.setSpacing(4)
         heading.addWidget(lbl("蓝图广场", "h1"))
         self.stats_lbl = lbl("", "muted")
+        self.stats_lbl.setObjectName("catalogStats")
         self.stats_lbl.setTextFormat(Qt.RichText)
         self.stats_lbl.setWordWrap(True)
         heading.addWidget(self.stats_lbl)
         top.addLayout(heading, 4)
-        self.search = QLineEdit()
-        self.search.setObjectName("catalogSearch")
-        self.search.setPlaceholderText("搜索蓝图、作者、标签或产物")
-        self.search.setClearButtonEnabled(True)
-        self.search.setMinimumWidth(270)
-        self.search.setMaximumWidth(410)
+        self.search = _CatalogSearch()
         self.search.returnPressed.connect(self.on_search)
         self.search.textChanged.connect(self._on_search_text)
         find = QShortcut(QKeySequence.StandardKey.Find, self)
@@ -919,6 +1043,11 @@ class CatalogPage(QWidget):
             self.w, "", allow_all=True, allow_unknown=True,
             placeholder="全部产物", on_change=self.on_product, parent=self)
         self.product_combo.setCursor(Qt.PointingHandCursor)
+        self.equivalent_combo = QComboBox()
+        self.equivalent_combo.setAccessibleName("戴森球当量")
+        self.equivalent_combo.addItem("全部当量", "")
+        self.equivalent_combo.currentIndexChanged.connect(self.on_equivalent)
+        self.equivalent_combo.hide()
         self.sort_combo = QComboBox()
         self.sort_combo.setAccessibleName("排序")
         for text, data in (("综合排序", "composite"), ("评分最高", "rating"),
@@ -927,7 +1056,7 @@ class CatalogPage(QWidget):
         self.sort_combo.setToolTip("综合排序按评分和使用量加权计算")
         self.sort_combo.currentIndexChanged.connect(self.on_sort)
         for widget, width in ((self.cat_combo, 122), (self.ver_combo, 116),
-                              (self.product_combo, 120), (self.sort_combo, 104)):
+                              (self.product_combo, 120), (self.equivalent_combo, 138), (self.sort_combo, 104)):
             widget.setMinimumWidth(width)
             widget.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             widget.setFixedHeight(36)
@@ -945,11 +1074,13 @@ class CatalogPage(QWidget):
         v.addWidget(self.scroll, 1)
 
         bottom = QHBoxLayout()
+        bottom.setSpacing(8)
         self.prev_btn = button("←  上一页", "ghost", self.prev_page)
         self.page_lbl = lbl("", "muted")
+        self.page_lbl.setObjectName("catalogStatus")
+        self.page_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.next_btn = button("下一页  →", "ghost", self.next_page)
-        bottom.addWidget(self.page_lbl)
-        bottom.addStretch(1)
+        bottom.addWidget(self.page_lbl, 1)
         bottom.addWidget(self.prev_btn)
         bottom.addWidget(self.next_btn)
         v.addLayout(bottom)
@@ -981,6 +1112,7 @@ class CatalogPage(QWidget):
         with QSignalBlocker(self.sort_combo):
             self.sort_combo.setCurrentIndex(self.sort_combo.findData(self.sort))
         self.q = self.kind = self.category_top = self.version_family = self.product = ""
+        self.dyson_equivalent = ""
         self.search.setText("")
         self.apply_view(None, refresh=refresh)
 
@@ -1010,6 +1142,11 @@ class CatalogPage(QWidget):
         self.page = 1
         self.refresh()
 
+    def on_equivalent(self, _index: int) -> None:
+        self.dyson_equivalent = self.equivalent_combo.currentData() or ""
+        self.page = 1
+        self.refresh()
+
     def prev_page(self) -> None:
         if self.page > 1:
             self.page -= 1
@@ -1022,24 +1159,48 @@ class CatalogPage(QWidget):
 
     # ----- refresh
 
+    def _set_status(self, text: str, state: str = "ready") -> None:
+        self.page_lbl.setText(text)
+        self.page_lbl.setAccessibleName(text)
+        if self.page_lbl.property("state") != state:
+            self.page_lbl.setProperty("state", state)
+            polish(self.page_lbl).update()
+
     def refresh(self, origin=None) -> None:
         self._origin = origin
         self.q = self.search.text().strip()
         self.prev_btn.setEnabled(False)
         self.next_btn.setEnabled(False)
         self.scroll.setEnabled(False)
-        self.page_lbl.setText("正在加载蓝图…")
+        if _remote_origin(self.w) and not self.w.user:
+            self.request.invalidate()
+            self.scroll.setEnabled(True)
+            self._set_status("请先登录")
+            self.stats_lbl.clear()
+            self._empty("登录远程蓝图库", "请先核对服务器地址，登录后浏览和订阅蓝图。",
+                        _login_label(self.w), self.w.open_login)
+            return
+        self._set_status("正在加载蓝图…", "busy")
+        dyson = self.kind == "dyson_sphere"
+        self.product_combo.setVisible(not dyson)
+        self.equivalent_combo.setVisible(dyson)
+        if dyson:
+            self.product = ""
+        else:
+            self.dyson_equivalent = ""
         params = dict(q=self.q, kind=self.kind, sort=self.sort, category_path=self.category_top,
                       version_family=self.version_family, tag=self.tag, without_tag=self.without_tag,
                       product=self.product, page_size=15)
+        if self.dyson_equivalent:
+            params["dyson_equivalent"] = self.dyson_equivalent
         api, page, view = self.w.api, self.page, self.active_view_id
         self.request.start(lambda: fetch_catalog(api, params, page, view))
 
     def _load_failed(self, message):
         self.scroll.setEnabled(True)
-        self.page_lbl.clear()
+        self._set_status("加载失败，可重新加载", "error")
         self.stats_lbl.clear()
-        self._empty("蓝图列表加载失败", message, "重新加载", self.refresh)
+        self._empty("蓝图列表加载失败", message, "重新加载", self.refresh, failed=True)
 
     def _render(self, result):
         facets, views, filters, data, self.page, self.total_pages = result
@@ -1047,6 +1208,7 @@ class CatalogPage(QWidget):
         self.category_top = filters["category_path"]
         self.version_family = filters["version_family"]
         self.product = filters["product"]
+        self.dyson_equivalent = filters.get("dyson_equivalent", "")
         self._fill_facet_combos(facets)
         self.product_combo.set_value(self.product)
         self._fill_view_buttons(views)
@@ -1055,7 +1217,7 @@ class CatalogPage(QWidget):
             f"<b style='color:#c9dddf'>{st.get(key, 0):,}</b> {name}"
             for key, name in (("blueprints", "张蓝图"), ("users", "位成员"),
                               ("subscriptions", "份订阅"), ("uses", "次使用"))))
-        self.page_lbl.setText(f"共 {data['total']} 张    ·    第 {self.page} / {self.total_pages} 页")
+        self._set_status(f"共 {data['total']} 张    ·    第 {self.page} / {self.total_pages} 页")
         self.prev_btn.setEnabled(self.page > 1)
         self.next_btn.setEnabled(self.page < self.total_pages)
 
@@ -1091,18 +1253,30 @@ class CatalogPage(QWidget):
         else:
             self.scroll.verticalScrollBar().setValue(0)
 
-    def _empty(self, title: str, description: str, action: str, callback) -> None:
-        host = QWidget()
+    def _empty(self, title: str, description: str, action: str, callback, *, failed=False) -> None:
+        host = QFrame()
+        host.setObjectName("catalogNotice")
+        host.setProperty("failed", failed)
         layout = QVBoxLayout(host)
-        layout.setSpacing(10)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.setSpacing(8)
         layout.addStretch()
         logo = QLabel()
-        logo.setPixmap(make_icon(160).pixmap(80, 80))
+        if failed:
+            logo.setObjectName("catalogWarning")
+            logo.setFixedSize(42, 42)
+            logo.setAlignment(Qt.AlignCenter)
+            logo.setText("!")
+        else:
+            icon = make_icon(104).pixmap(104, 104)
+            icon.setDevicePixelRatio(2)
+            logo.setPixmap(icon)
         layout.addWidget(logo, 0, Qt.AlignHCenter)
-        layout.addSpacing(6)
+        layout.addSpacing(4)
         layout.addWidget(lbl(title, "h2"), 0, Qt.AlignHCenter)
         detail = lbl(description, "muted", wrap=True)
-        detail.setTextFormat(Qt.PlainText)
+        detail.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        detail.setToolTip(literal_text(description))
         detail.setAlignment(Qt.AlignCenter)
         layout.addWidget(detail)
         layout.addSpacing(8)
@@ -1120,6 +1294,17 @@ class CatalogPage(QWidget):
                 for item in facets.get(key) or []:
                     combo.addItem(f"{item['name']}（{item['count']}）", item["name"])
                 combo.setCurrentIndex(max(0, combo.findData(value)))
+        combo = self.equivalent_combo
+        with QSignalBlocker(combo):
+            combo.clear()
+            combo.addItem("全部当量", "")
+            names = {"known": "已知当量", "unknown": "未知当量", "overflow": "超限待核对"}
+            if self.kind == "dyson_sphere":
+                for item in facets.get("dyson_equivalents") or []:
+                    key = item["name"]
+                    combo.addItem(f"{names.get(key, '当量 ' + key)}（{item['count']}）", key)
+            combo.setCurrentIndex(max(0, combo.findData(self.dyson_equivalent)))
+            combo.setToolTip(combo.currentText())
 
     def _fill_view_buttons(self, views: list[dict]) -> None:
         if views != self.views or not self.view_buttons:
@@ -1412,7 +1597,7 @@ def _show_sync_result(parent, report: dict) -> None:
 
 
 def _sync_library(window, after=None):
-    if not window.ensure_login():
+    if _remote_origin(window) or not window.ensure_login():
         return
     api = window.api
 
@@ -1620,21 +1805,20 @@ class DetailPage(QWidget):
 
     def _egg_animation(self) -> None:
         btn = getattr(self, "_egg_btn", None)
-        if btn is None:
+        if btn is None or reduced_motion():
             return
         try:
-            geo = btn.geometry()
-            anim = QPropertyAnimation(btn, b"geometry", self)
-            anim.setDuration(520)
-            anim.setKeyValueAt(0.0, geo)
-            anim.setKeyValueAt(0.3, geo.translated(0, -14))
-            anim.setKeyValueAt(0.55, geo.translated(0, 4))
-            anim.setKeyValueAt(0.8, geo.translated(0, -5))
-            anim.setKeyValueAt(1.0, geo)
-            anim.setEasingCurve(QEasingCurve.OutBounce)
-            anim.start(QPropertyAnimation.DeleteWhenStopped)
-        except Exception:
-            pass
+            if not btn.isVisible():
+                return
+        except RuntimeError:
+            return  # 定时器生效前已切换蓝图，旧评分按钮已被释放
+        anim = QPropertyAnimation(btn, b"iconSize", btn)
+        anim.setDuration(160)
+        anim.setStartValue(btn.iconSize())
+        anim.setKeyValueAt(0.5, QSize(24, 24))
+        anim.setEndValue(QSize(30, 30))
+        anim.setEasingCurve(QEasingCurve.OutCubic)
+        anim.start(QPropertyAnimation.DeleteWhenStopped)
 
     def refresh(self) -> None:
         if self.bp_id is not None:
@@ -1663,6 +1847,9 @@ class DetailPage(QWidget):
     def _render(self, result):
         self.scroll.setEnabled(True)
         bp, local = result
+        remote = _remote_origin(self.w)
+        if remote:
+            local = None
         self._bp = bp
         self._saved({"favorited": bool(bp.get("favorited"))})
         self.compare_button.set_blueprint(bp)
@@ -1760,7 +1947,13 @@ class DetailPage(QWidget):
                 ("指纹", (bp.get("fingerprint") or "")[:16] + "…"),
             ]
         elif kind == "dyson_sphere":
+            value = bp.get("dyson_equivalent")
+            source = bp.get("dyson_equivalent_source")
+            text = "未知（超限待核对）" if source == "overflow" else "未知"
+            if value is not None:
+                text = str(value) + {"manual": "（手填）", "title": "（标题）"}.get(source, "")
             entries = [
+                ("戴森球当量", text),
                 ("类型", "戴森球蓝图"), ("分类", (bp.get("category_path") or "—").replace("/", " › ")),
                 ("游戏版本", bp.get("game_version") or "—"),
                 ("文件大小", fmt_bytes(bp.get("size_bytes"))),
@@ -1829,7 +2022,8 @@ class DetailPage(QWidget):
         hl = QVBoxLayout(how)
         hl.setContentsMargins(22, 16, 22, 16)
         hl.addWidget(lbl("怎么装进游戏", "h2"))
-        help_lab = QLabel(KIND_HELP.get(kind, KIND_HELP["factory"]))
+        help_text = REMOTE_HELP if remote else KIND_HELP
+        help_lab = QLabel(help_text.get(kind, help_text["factory"]))
         help_lab.setWordWrap(True)
         help_lab.setStyleSheet("color:#a9bcd6;font-size:13px;")
         hl.addWidget(help_lab)
@@ -1922,8 +2116,10 @@ class DetailPage(QWidget):
         lc = QVBoxLayout(loc_card)
         lc.setContentsMargins(18, 16, 18, 16)
         lc.setSpacing(6)
-        lc.addWidget(lbl("本机同步", "h2"))
-        if local and local.get("enabled"):
+        lc.addWidget(lbl("远程订阅" if remote else "本机同步", "h2"))
+        if remote:
+            lc.addWidget(lbl("订阅保存在服务器。请手动另存蓝图或复制蓝图码，订阅不会写入游戏目录。", "muted", wrap=True))
+        elif local and local.get("enabled"):
             folder = target_path(bp, local["location"]["blueprint_dir"]).parent
             path = QLabel(str(folder))
             path.setProperty("role", "path")
@@ -1989,7 +2185,8 @@ class DetailPage(QWidget):
         if not self.w.ensure_login():
             return
         api, bp_id = self.w.api, self.bp_id
-        run_operation(self.w, "更新订阅", "正在更新订阅并核对本机文件。",
+        progress = "正在更新远程订阅。" if _remote_origin(self.w) else "正在更新订阅并核对本机文件。"
+        run_operation(self.w, "更新订阅", progress,
                       lambda _: api.post(f"/api/blueprints/{bp_id}/subscribe", {"on": subscribe}, timeout=3600),
                       self._subscription_complete)
 
@@ -1997,7 +2194,7 @@ class DetailPage(QWidget):
         subscribed = result["blueprint"].get("subscribed")
         status = "已订阅" if subscribed else "已取消订阅"
         report = result.get("sync")
-        if not _sync_warnings(self, result, status) and report:
+        if not _remote_origin(self.w) and not _sync_warnings(self, result, status) and report:
             if subscribed:
                 status += "，已同步到本机"
             elif any(int(x["id"]) == self.bp_id for x in report["removed"]):
@@ -2020,6 +2217,8 @@ class DetailPage(QWidget):
 
     def _apply_dyson(self) -> None:
         """在游戏里一键应用：首次提示装 BepInEx 插件；然后写请求、等插件回话。"""
+        if _remote_origin(self.w):
+            return
         try:
             bp = self.w.api.blueprint(self.bp_id)
             local = self.w.api.get("/api/local/status")
@@ -2275,7 +2474,7 @@ class SubmitPage(QWidget):
         b.addWidget(s)
         row = QHBoxLayout()
         row.addStretch(1)
-        row.addWidget(button("登录 / 注册", "primary", lambda: self.w.open_login()))
+        row.addWidget(button(_login_label(self.w), "primary", lambda: self.w.open_login()))
         row.addStretch(1)
         b.addLayout(row)
         v.addWidget(box)
@@ -2387,6 +2586,8 @@ class SubmitPage(QWidget):
             heading.addSpacing(12)
             heading.addWidget(link_button("切回独立投稿", switch_to_new))
         content.addLayout(heading)
+        if origin := _remote_origin(self.w):
+            content.addWidget(lbl(f"投稿目标  {origin}。草稿仅保存在这台电脑。", "muted", wrap=True))
         if draft.read_error:
             # 不初始化空白表单，否则下一次自动保存会覆盖暂时无法读取的原稿。
             detail = lbl(f"原草稿已保留。请检查文件和读取权限后重试。\n{draft.read_error}", "muted", wrap=True)
@@ -2431,9 +2632,16 @@ class SubmitPage(QWidget):
         title_edit = QLineEdit()
         title_edit.setAccessibleName("标题")
         title_edit.setPlaceholderText("留空时使用蓝图名称或文件名")
-        title_edit.setMaxLength(100)
+        if kind_combo.currentData() != "dyson_sphere":
+            title_edit.setMaxLength(100)
         title_edit.setText(restored.get("title", (report or {}).get("blueprint_title") or source.get("title") or ""))
         meta.addWidget(title_edit)
+        equivalent_label = lbl("戴森球当量（可选）", "muted")
+        equivalent = EquivalentEdit(title_edit)
+        equivalent.setText(restored.get("dyson_equivalent_input", ""))
+        equivalent_help = lbl("手填优先。留空时从标题末尾的 --数字 识别，否则显示未知。", "muted", wrap=True)
+        for field in (equivalent_label, equivalent, equivalent_help):
+            meta.addWidget(field)
         meta.addWidget(lbl("说明", "muted"))
         desc_edit = QPlainTextEdit()
         desc_edit.setAccessibleName("说明")
@@ -2480,24 +2688,34 @@ class SubmitPage(QWidget):
 
         def capture() -> dict:
             return {"kind": kind_combo.currentData(), "title": title_edit.text(),
+                    "dyson_equivalent_input": equivalent.text(),
                     "description": desc_edit.toPlainText(), "price": price_spin.value(),
                     "text": text_edit.toPlainText(), "pending_link": pending_link,
                     **state, **factory.draft_data()}
 
         def clear_file() -> None:
             state.update(file_name="", content_base64="", file_size=0)
+            equivalent.set_fallback("")
             drop.setToolTip("")
             drop.setText("拖入机甲文件（.mecha）" if kind_combo.currentData() == "mecha"
                          else "拖入蓝图文件（.txt 或 .mecha），自动识别类型")
 
         def set_file(name: str, content_base64: str, size: int) -> None:
             state.update(file_name=name, content_base64=content_base64, file_size=size)
+            equivalent.set_fallback(Path(name).stem)
             drop.setToolTip(literal_text(name))
             name = drop.fontMetrics().elidedText(name, Qt.ElideMiddle, max(220, drop.width() - 120))
             drop.setText(f"已选择  {name}  ·  {fmt_bytes(size)}")
 
         def apply_kind() -> None:
             kind = kind_combo.currentData()
+            for field in (equivalent_label, equivalent, equivalent_help):
+                field.setVisible(kind == "dyson_sphere")
+            # 戴森球标题由服务端验长，输入框截断会把尾部数字识别成另一个值。
+            if kind == "dyson_sphere":
+                title_edit.setMaxLength(32767)
+            elif not title_edit.text():
+                title_edit.setMaxLength(100)
             factory.setVisible(kind == "factory")
             if kind == "factory":
                 left.insertWidget(1, meta_card)
@@ -2613,6 +2831,10 @@ class SubmitPage(QWidget):
                 except ValueError as exc:
                     QMessageBox.information(self, "请检查生产配方", str(exc))
                     return
+            elif kind == "dyson_sphere":
+                if not equivalent.valid():
+                    return
+                body.update(equivalent.changes())
             try:
                 r = self.w.api.post("/api/blueprints", body)
                 bpx = r["blueprint"]
@@ -2652,6 +2874,7 @@ class SubmitPage(QWidget):
             show_pending_link()
         draft.watch(capture)
         for signal in (kind_combo.currentIndexChanged, title_edit.textChanged, desc_edit.textChanged,
+                       equivalent.textChanged,
                        price_spin.valueChanged, text_edit.textChanged, factory.picker.toggled,
                        factory.production.changed):
             signal.connect(draft.changed)
@@ -2684,7 +2907,7 @@ class MePage(QWidget):
         v.addStretch(1)
         v.addWidget(lbl("先登录", "h2"), 0, Qt.AlignCenter)
         v.addWidget(lbl("登录后可查看自己的投稿、订阅和反馈。", "muted"), 0, Qt.AlignCenter)
-        v.addWidget(button("登录 / 注册", "primary", self.w.open_login), 0, Qt.AlignCenter)
+        v.addWidget(button(_login_label(self.w), "primary", self.w.open_login), 0, Qt.AlignCenter)
         v.addStretch(1)
 
     # ----- 我的订阅
@@ -2736,13 +2959,17 @@ class MePage(QWidget):
         fields.setContentsMargins(4, 4, 12, 4)
         form = QFormLayout()
         title = QLineEdit(bp.get("title") or "")
-        title.setMaxLength(200)
+        equivalent = EquivalentEdit(title, bp) if bp.get("kind") == "dyson_sphere" else None
+        if equivalent is None:
+            title.setMaxLength(200)
         desc = QPlainTextEdit(bp.get("description") or "")
         desc.setFixedHeight(90)
         price = QSpinBox()
         price.setRange(0, int(self.w.user.get("max_price", 1)))
         price.setValue(int(bp.get("price") or 0))
         form.addRow("标题", title)
+        if equivalent is not None:
+            form.addRow("戴森球当量（可选）", equivalent)
         form.addRow("说明", desc)
         form.addRow("使用积分", price)
         fields.addLayout(form)
@@ -2757,6 +2984,10 @@ class MePage(QWidget):
         def save_changes() -> None:
             payload = {"title": title.text().strip(), "price": price.value(),
                        "description": desc.toPlainText().strip()}
+            if equivalent is not None:
+                if not equivalent.valid():
+                    return
+                payload.update(equivalent.changes())
             try:
                 if factory:
                     payload.update(factory.collect())
@@ -2805,133 +3036,88 @@ class MePage(QWidget):
     # ----- 举报与反馈
 
     STATUS_LABEL = {
-        "open": "等作者处理", "new_version": "作者上传了新版本，等你确认",
-        "resolved": "已处理", "dismissed": "已驳回", "arbitration": "已申请裁决",
-        "arbitration_void": "裁决流局（等平台人工处理）",
+        "open": "待处理", "new_version": "已有新版", "arbitration": "评审中",
+        "resolved": "已处理", "dismissed": "已驳回", "arbitration_void": "裁决流局",
     }
 
     def _feedback_tab(self, fb: dict) -> QWidget:
-        authored = fb.get("authored") or []
-        reported = fb.get("reported") or []
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         host = QWidget()
-        v = QVBoxLayout(host)
-        v.setContentsMargins(0, 8, 8, 8)
-        v.setSpacing(8)
-
-        def lname(level) -> str:
-            try:
-                return self.w.level_names.get(int(level), str(level))
-            except (TypeError, ValueError):
-                return str(level)
-
-        v.addWidget(lbl("别人对我蓝图的举报 / 反馈", "h2"))
-        if not authored:
-            v.addWidget(lbl("暂时没有。", "muted"))
-        for rep in authored:
-            card = QFrame()
-            card.setProperty("card", True)
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(14, 10, 14, 10)
-            cl.setSpacing(4)
-            hl = QHBoxLayout()
-            hl.addWidget(link_button(f"《{rep.get('blueprint_title') or '蓝图'}》",
-                                    lambda i=int(rep["blueprint_id"]): self.w.open_detail(i)))
-            hl.addWidget(lbl(f"· {rep.get('reason') or ''}", "muted"))
-            hl.addStretch(1)
-            hl.addWidget(lbl(self.STATUS_LABEL.get(rep.get("status") or "open", rep.get("status") or ""), "muted"))
-            cl.addLayout(hl)
-            if rep.get("detail"):
-                cl.addWidget(lbl("举报说明：" + rep["detail"], "muted", wrap=True))
-            cl.addWidget(lbl(
-                f"#{rep['id']} · 举报人 {rep.get('reporter_name') or ''}（{lname(rep.get('reporter_level'))}）"
-                f" · {fmt_time(rep.get('created_at'))}", "muted"))
-            br = QHBoxLayout()
-            if rep.get("new_blueprint_id"):
-                br.addWidget(link_button("查看新版本",
-                                         lambda i=int(rep["new_blueprint_id"]): self.w.open_detail(i)))
-            br.addWidget(button("处理举报…", "primary", lambda r=rep: self._handle_feedback(r)))
-            if not rep.get("arbitration_id"):
-                br.addWidget(button("申请裁决", "ghost",
-                                    lambda r=rep: self._open_arbitration(r)))
-            else:
-                br.addWidget(link_button("查看裁决", lambda: self.w.show_page("arbitration")))
-            br.addStretch(1)
-            cl.addLayout(br)
-            v.addWidget(card)
-
-        v.addSpacing(8)
-        v.addWidget(lbl("我提交的举报 / 反馈", "h2"))
-        if not reported:
-            v.addWidget(lbl("你还没提交过。", "muted"))
-        for rep in reported:
-            card = QFrame()
-            card.setProperty("card", True)
-            cl = QVBoxLayout(card)
-            cl.setContentsMargins(14, 10, 14, 10)
-            cl.setSpacing(4)
-            hl = QHBoxLayout()
-            hl.addWidget(link_button(f"《{rep.get('blueprint_title') or '蓝图'}》",
-                                    lambda i=int(rep["blueprint_id"]): self.w.open_detail(i)))
-            hl.addWidget(lbl(f"· {rep.get('reason') or ''}", "muted"))
-            hl.addStretch(1)
-            hl.addWidget(lbl(self.STATUS_LABEL.get(rep.get("status") or "open", rep.get("status") or ""), "muted"))
-            cl.addLayout(hl)
-            if rep.get("new_blueprint_id"):
-                cl.addWidget(lbl("作者已经上传了一版新蓝图，点进去看看是不是还是原来的问题；"
-                                 "还有问题就在新版本的详情页点「举报与反馈」继续。", "muted", wrap=True))
-            br = QHBoxLayout()
-            if rep.get("new_blueprint_id"):
-                br.addWidget(button("查看新版本", "ghost",
-                                    lambda i=int(rep["new_blueprint_id"]): self.w.open_detail(i)))
-            if rep.get("arbitration_id"):
-                br.addWidget(link_button("查看裁决", lambda: self.w.show_page("arbitration")))
-            br.addStretch(1)
-            cl.addLayout(br)
-            v.addWidget(card)
-        v.addStretch(1)
+        column = QVBoxLayout(host)
+        column.setContentsMargins(0, 8, 8, 8)
+        column.setSpacing(10)
+        for key, title in (("authored", "收到的举报与反馈"), ("reported", "我提交的举报与反馈")):
+            reports = fb.get(key) or []
+            column.addWidget(lbl(f"{title}  ·  {len(reports)}", "h2"))
+            if not reports:
+                column.addWidget(lbl("暂时没有记录。", "muted"))
+            for report in reports:
+                column.addWidget(self._feedback_card(report, key == "authored"))
+        column.addStretch(1)
         scroll.setWidget(host)
         return scroll
 
-    def _start_new_version(self, report: dict) -> None:
-        self.w.submit_page.start_new_version(report)
-
-    def _handle_feedback(self, report: dict) -> None:
-        box = QMessageBox(self)
-        box.setWindowTitle("处理举报与反馈")
-        box.setTextFormat(Qt.PlainText)
-        box.setText(
-            f"《{report.get('blueprint_title') or ''}》\n"
-            f"举报/反馈：{report.get('reason') or ''}\n"
-            + ((report.get("detail") or "").strip() or "（没写说明）") + "\n\n"
-            "处理方式：\n• 上传新版本：保存后会通知举报者去看新版\n"
-            "• 申请裁决：觉得举报没道理，交给裁决庭公开投票")
-        upload_btn = box.addButton("上传新版本", QMessageBox.ButtonRole.AcceptRole)
-        arb_btn = box.addButton("申请裁决", QMessageBox.ButtonRole.ActionRole)
-        box.addButton("先不处理", QMessageBox.ButtonRole.RejectRole)
-        box.exec()
-        if box.clickedButton() is upload_btn:
-            self._start_new_version(report)
-        elif box.clickedButton() is arb_btn:
-            self._open_arbitration(report)
+    def _feedback_card(self, report: dict, received: bool) -> QWidget:
+        case_id = report.get("arbitration_id")
+        status = report.get("status") or ("arbitration" if case_id else "open")
+        card = QFrame()
+        card.setProperty("card", True)
+        body = QVBoxLayout(card)
+        body.setContentsMargins(16, 12, 16, 12)
+        body.setSpacing(6)
+        head = QHBoxLayout()
+        title = f"《{report.get('blueprint_title') or '蓝图'}》"
+        original = link_button(title.replace("&", "&&"), lambda: self.w.open_detail(int(report["blueprint_id"])))
+        original.setToolTip(literal_text(title))
+        original.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        head.addWidget(original, 1)
+        head.addWidget(lbl(self.STATUS_LABEL.get(status, "已记录"), "stat"))
+        body.addLayout(head)
+        meta = f"反馈 #{report['id']}  ·  {fmt_time(report.get('created_at'))}"
+        if received:
+            level = self.w.level_name_of({"level": report.get("reporter_level")})
+            meta += f"  ·  举报人 {report.get('reporter_name') or '—'}（{level}）"
+        body.addWidget(lbl(meta, "muted", wrap=True))
+        for key, role in (("reason", "h3"), ("detail", "muted")):
+            if report.get(key):
+                text = lbl(report[key], role, wrap=True)
+                text.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                body.addWidget(text)
+        actions = QHBoxLayout()
+        if report.get("new_blueprint_id"):
+            actions.addWidget(link_button("查看新版本", lambda: self.w.open_detail(int(report["new_blueprint_id"]))))
+            if not received and not case_id:
+                body.addWidget(lbl("请核对修复情况。新版仍有问题时，可在新版详情继续反馈。", "muted", wrap=True))
+        if case_id:
+            actions.addWidget(link_button("查看裁决", lambda: self.w.arbitration_page.open_case(int(case_id))))
+        elif received and status in ("open", "new_version") and permissions.level_of(self.w.user) != 6:
+            if self.w.user.get("can_upload") or permissions.is_admin(self.w.user):
+                actions.addWidget(button("上传新版本", "primary", lambda: self.w.submit_page.start_new_version(report)))
+            actions.addWidget(button("申请裁决", "ghost", lambda: self._open_arbitration(report)))
+        if actions.count():
+            actions.addStretch(1)
+            body.addLayout(actions)
+        return card
 
     def _open_arbitration(self, report: dict) -> None:
-        text, ok = QInputDialog.getMultiLineText(
-            self, "申请赛博判官评审",
-            "把举报交给大家公开评审（48 小时，满 11 位判官才开奖）。\n"
-            "写一句你的申诉（会公开显示给判官看）：",
-            "我认为这个举报不成立，因为……")
-        if not ok:
-            return
+        text = ""
+        while True:
+            text, ok = QInputDialog.getMultiLineText(
+                self, f"申请裁决 · 反馈 #{report['id']}",
+                "提交后公开举报和申诉，进入 48 小时评审，不能再为本条反馈关联新版。\n"
+                "请说明分歧或复现条件，最多 2000 字。", text)
+            if not ok:
+                return
+            if len(text.strip()) <= 2000:
+                break
+            QMessageBox.warning(self, "申诉过长", "申诉内容不能超过 2000 字。")
         try:
-            self.w.api.post(f"/api/reports/{report['id']}/arbitration",
-                            {"appeal_text": text.strip()})
-            self.w.statusBar().showMessage("已经提交到裁决庭了", 4000)
-            self.w.show_page("arbitration")
+            result = self.w.api.post(f"/api/reports/{report['id']}/arbitration", {"appeal_text": text.strip()})
         except ApiError as exc:
-            QMessageBox.warning(self, "申请不了", exc.message)
+            QMessageBox.warning(self, "申请裁决失败", literal_text(exc.message))
+            return
+        self.w.arbitration_page.open_case(int(result["case"]["id"]))
 
 
 class ProfilePage(QWidget):
@@ -3030,7 +3216,8 @@ class ProfilePage(QWidget):
             restore_after_layout(self, origin, content)
 
     def _overview(self, r):
-        from .profile_widgets import ProfileName, connection_tile, profile_stat
+        from .cosmetics import profile_name, title_badge
+        from .profile_widgets import connection_tile, profile_stat
 
         u = r.get("user") or {}
         st = r.get("stats") or {}
@@ -3057,24 +3244,21 @@ class ProfilePage(QWidget):
         av.setPixmap(avatar)
         av.setFixedSize(80, 80)
         av.setAlignment(Qt.AlignCenter)
-        av.setStyleSheet("border: 1px solid #39616a; border-radius: 40px;")
         hl.addWidget(av, 0, 0, 2 if buid else 1, 1, Qt.AlignVCenter)
         info = QVBoxLayout()
         info.setSpacing(4)
         info.setAlignment(Qt.AlignVCenter)
         nh = QHBoxLayout()
         nh.setSpacing(10)
-        nh.addWidget(ProfileName(u.get("display_name") or u.get("username") or "未命名用户"))
+        nh.addWidget(profile_name(u))
         if u.get("sponsor_active"):
             badge = lbl("✦ 星冕赞助者")
             badge.setStyleSheet("background: #362e1b; color: #f4d899; font-size: 11px;"
                                 "font-weight: 600; padding: 3px 7px; border-radius: 5px;")
             nh.addWidget(badge, 0, Qt.AlignVCenter)
-        title = (u.get("equipped") or {}).get("title")
-        title_name = {"title_tyson": "🏆 戴森球大亨", "title_traveler": "🌌 光年旅人",
-                      "title_fisher": "🐟 摸鱼达人"}.get(title)
-        if title_name:
-            nh.addWidget(lbl(title_name, "muted"))
+        title = title_badge(u)
+        if title:
+            nh.addWidget(title)
         nh.addStretch(1)
         if not is_self:
             following = bool(r.get("is_following"))
@@ -3440,7 +3624,9 @@ class WalletPage(QWidget):
         self._content = widget
         self.area.addWidget(widget, 1)
 
-    def refresh(self) -> None:
+    def refresh(self, *, selection=None) -> None:
+        from .shop import Wardrobe
+
         u = self.w.user
         if not u:
             w = QWidget()
@@ -3448,7 +3634,7 @@ class WalletPage(QWidget):
             v.addWidget(lbl("积分商城", "h1"))
             v.addWidget(lbl("登录后可以签到、拿积分换装扮，也可以查看星冕赞助者名单。", "muted"))
             row = QHBoxLayout()
-            row.addWidget(button("登录 / 注册", "primary", self.w.open_login))
+            row.addWidget(button(_login_label(self.w), "primary", self.w.open_login))
             row.addWidget(button("赞助者名单 →", "ghost", self._open_sponsors))
             row.addStretch(1)
             v.addLayout(row)
@@ -3456,8 +3642,8 @@ class WalletPage(QWidget):
             self._set(w)
             return
         try:
-            wallet = self.w.api.get("/api/me/wallet")
             shop = self.w.api.get("/api/shop")
+            wallet = shop.get("wallet") or self.w.api.get("/api/me/wallet")
         except ApiError as exc:
             QMessageBox.warning(self, "加载失败", exc.message)
             return
@@ -3468,10 +3654,20 @@ class WalletPage(QWidget):
         v = QVBoxLayout(host)
         v.setContentsMargins(0, 0, 8, 8)
         v.setSpacing(10)
-        v.addWidget(lbl("积分商城", "h1"))
-        v.addWidget(lbl(f"当前积分 {wallet.get('points', 0)} · "
-                        f"作者等级 {wallet.get('author_level_name', '')}"
-                        f" · 最高定价 {wallet.get('max_price', 1)} 积分", "h2"))
+        heading = QHBoxLayout()
+        heading.addWidget(lbl("积分商城", "h1"))
+        heading.addSpacing(12)
+        heading.addWidget(lbl(f"当前积分 {wallet.get('points', 0)}", "h2"))
+        level = ElidedLabel(f"作者等级 {wallet.get('author_level_name', '')}"
+                            f" · 最高定价 {wallet.get('max_price', 1)} 积分")
+        level.setProperty("role", "muted")
+        heading.addWidget(level, 1)
+        if wallet.get("checked_in_today"):
+            heading.addWidget(lbl("今日已签到", "stat"))
+        else:
+            heading.addWidget(lbl(f"每日 +{economy.CHECKIN_BASE} 积分", "muted"))
+            heading.addWidget(button("今天签到", "gold", self._checkin))
+        v.addLayout(heading)
 
         # 作者经验条：只展示进度，不公示算法；ⓘ 悬停说明满级 Lv.10。
         exp = int(wallet.get("author_exp") or 0)
@@ -3507,22 +3703,8 @@ class WalletPage(QWidget):
         if wallet.get("sponsor_active"):
             v.addWidget(lbl("✦ 你已是星冕赞助者，感谢支持。", "muted"))
 
-        # 签到
-        sign = QFrame()
-        sign.setProperty("card", True)
-        sl = QVBoxLayout(sign)
-        sl.setContentsMargins(18, 12, 18, 12)
-        sl.addWidget(lbl("每日签到", "h2"))
-        sl.addWidget(lbl("每天签到 +10 积分（每天一次）。10 积分够下 10 张 1 积分的普通蓝图。",
-                         "muted", wrap=True))
-        if wallet.get("checked_in_today"):
-            sl.addWidget(lbl("今天已经签到过了，明天再来。", "muted"))
-        else:
-            srow = QHBoxLayout()
-            srow.addWidget(button("今天签到", "gold", self._checkin))
-            srow.addStretch(1)
-            sl.addLayout(srow)
-        v.addWidget(sign)
+        v.addWidget(Wardrobe(u, shop.get("items") or [], wallet.get("points", 0),
+                             scroll, self._buy, self._equip, selection))
 
         # 赞助（不是会员；没有功能特权）
         sp = QFrame()
@@ -3536,7 +3718,7 @@ class WalletPage(QWidget):
         banner = QLabel()
         pm = QPixmap(str(asset_path("defaults/sponsor_placeholder.png")))
         if not pm.isNull():
-            banner.setPixmap(pm.scaled(960, 230, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+            banner.setPixmap(pm.scaled(720, 175, Qt.KeepAspectRatio, Qt.SmoothTransformation))
         banner.setAlignment(Qt.AlignCenter)
         spl.addWidget(banner)
         srow = QHBoxLayout()
@@ -3546,31 +3728,6 @@ class WalletPage(QWidget):
         spl.addLayout(srow)
         v.addWidget(sp)
 
-        # 商城
-        shopc = QFrame()
-        shopc.setProperty("card", True)
-        shl = QVBoxLayout(shopc)
-        shl.setContentsMargins(18, 12, 18, 12)
-        shl.addWidget(lbl("积分换装扮", "h2"))
-        grid = QGridLayout()
-        for i, it in enumerate(shop.get("items") or []):
-            box = QFrame()
-            bl = QVBoxLayout(box)
-            bl.addWidget(lbl(f"{it.get('icon') or '🎨'}  {it.get('name')}", "h2"))
-            bl.addWidget(lbl(f"{it.get('price')} 积分 · {it.get('description') or ''}", "muted", wrap=True))
-            if it.get("owned"):
-                eq = (u.get("equipped") or {})
-                if eq.get(it.get("kind")) == it.get("code"):
-                    bl.addWidget(lbl("已装备", "muted"))
-                else:
-                    bl.addWidget(button("装备", "ghost",
-                                        lambda c=it.get("code"): self._equip(c)))
-            else:
-                bl.addWidget(button(f"购买（{it.get('price')} 分）", "ghost",
-                                    lambda c=it.get("code"): self._buy(c)))
-            grid.addWidget(box, i // 4, i % 4)
-        shl.addLayout(grid)
-        v.addWidget(shopc)
         v.addStretch(1)
         scroll.setWidget(host)
         self._set(scroll)
@@ -3592,197 +3749,201 @@ class WalletPage(QWidget):
         QMessageBox.information(self, "赞助入口筹备中", "赞助通道暂时还没开，先不收款。\n"
                                                         "开了会在这里和更新公告里说。")
 
-    def _buy(self, code: str) -> None:
+    def _buy(self, item: dict) -> None:
+        if QMessageBox.question(self, "购买装扮", literal_text(
+                f"花费 {item['price']} 积分收藏「{item['name']}」？购买后可随时装备或卸下。"),
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
         try:
+            code = item["code"]
             r = self.w.api.post("/api/shop/buy", {"code": code})
             self.w.set_user(r["user"])
-            QMessageBox.information(self, "买好了", "装扮已经进你的仓库，可以点装备了。")
-            self.refresh()
+            self.refresh(selection=code)
+            self.w.statusBar().showMessage(f"已收藏「{item['name']}」，现在可以装备了。", 4000)
         except ApiError as exc:
             QMessageBox.warning(self, "买不了", exc.message)
 
-    def _equip(self, code: str) -> None:
+    def _equip(self, *, code=None, kind=None) -> None:
         try:
-            r = self.w.api.post("/api/shop/equip", {"code": code})
+            r = self.w.api.post("/api/shop/equip", {"code": code} if code else {"kind": kind})
             self.w.set_user(r["user"])
             self.refresh()
         except ApiError as exc:
-            QMessageBox.warning(self, "装不上", exc.message)
+            QMessageBox.warning(self, "装扮更新失败", exc.message)
 
 
 # --------------------------------------------------------------------------- #
-# 裁决（像美团的争议评审：看双方、下载、投票 + 评论）
+# 裁决庭
 # --------------------------------------------------------------------------- #
 
 class ArbitrationPage(QWidget):
-    """裁决庭：照着美团「小美评审团 / 赛博判官」的公开评审来。"""
-
-    RESULT_LABEL = {"problem": "举报成立（蓝图有问题）",
-                    "ok": "举报不成立（蓝图没问题）", "void": "流局（不足 11 人 / 平票）"}
+    """一次只展开一案。从反馈进来时直接定位到对应的裁决。"""
 
     def __init__(self, window: MainWindow):
         super().__init__()
         self.w = window
-        v = QVBoxLayout(self)
-        v.setContentsMargins(28, 22, 28, 16)
-        v.setSpacing(8)
-        v.addWidget(lbl("裁决庭 · 赛博判官", "h1"))
-        v.addWidget(lbl("蓝图的举报被作者申诉后，就变成公开评审：任何登录且不是当事人的用户都能当赛博判官——"
-                        "看举报和作者申诉、下载原版和新版自己试、投「举报成立 / 不成立」并写判词。"
-                        "评审 48 小时；满 11 位判官才开奖，多数（风纪委员 1 票记 10 票）的一边胜；"
-                        "不足 11 人或平票就流局。", "muted", wrap=True))
+        self.cases = {}
+        self.case_id = None
+        self._drafts = {}
+        self._account = None
+        self._target = None
+        column = QVBoxLayout(self)
+        column.setContentsMargins(28, 18, 28, 14)
+        column.setSpacing(10)
+        head = QHBoxLayout()
+        head.addWidget(lbl("裁决庭", "h1"))
+        self.count = lbl("", "muted")
+        head.addWidget(self.count)
+        head.addStretch(1)
+        head.addWidget(link_button("评审规则", self._rules))
+        head.addWidget(button("刷新", "ghost", self.refresh))
+        column.addLayout(head)
+
+        controls = QHBoxLayout()
+        self.filter = QComboBox()
+        self.filter.setAccessibleName("裁决状态")
+        self.filter.addItems(["全部案件", "评审中", "已结案", "与我相关"])
+        self.filter.currentIndexChanged.connect(self._filter)
+        controls.addWidget(self.filter)
+        self.selector = QComboBox()
+        self.selector.setAccessibleName("选择裁决案件")
+        self.selector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.selector.setMinimumContentsLength(12)
+        self.selector.currentIndexChanged.connect(self._select)
+        controls.addWidget(self.selector, 1)
+        self.prev = button("上一案", "ghost", lambda: self.selector.setCurrentIndex(self.selector.currentIndex() - 1))
+        self.next = button("下一案", "ghost", lambda: self.selector.setCurrentIndex(self.selector.currentIndex() + 1))
+        controls.addWidget(self.prev)
+        controls.addWidget(self.next)
+        column.addLayout(controls)
         self.scroll = QScrollArea()
         self.scroll.setWidgetResizable(True)
-        self.scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
-        v.addWidget(self.scroll, 1)
+        column.addWidget(self.scroll, 1)
+
+    def _rules(self) -> None:
+        QMessageBox.information(
+            self, "评审规则",
+            "请依据被举报原版判断，新版用于对照。作者和举报人可参与讨论，不能为本案投票。\n\n"
+            "评审持续 48 小时。每人一票，截止前可改。风纪委员每人计 10 票，其他评审每人计 1 票。\n\n"
+            "至少 11 人投票才比较双方加权票数，人数不足或平票则流局。管理员可按已有票数提前结案。\n\n"
+            "讨论和投票理由公开展示，讨论不计票。结案后仅供查阅。")
+
+    def reset_account(self) -> None:
+        self._drafts.clear()
+        self._account = self._target = self.case_id = None
+        self.cases.clear()
+        with QSignalBlocker(self.filter):
+            self.filter.setCurrentIndex(0)
+        self.count.clear()
+        with QSignalBlocker(self.selector):
+            self.selector.clear()
+        set_scroll_content(self.scroll, QWidget())
+
+    def open_case(self, case_id: int) -> None:
+        self._target = case_id
+        with QSignalBlocker(self.filter):
+            self.filter.setCurrentIndex(0)
+        self.w.show_page("arbitration")
 
     def refresh(self) -> None:
+        uid = (self.w.user or {}).get("id")
+        if self._account != uid:
+            target = self._target
+            self.reset_account()
+            self._account = uid
+            self._target = target
         try:
             cases = self.w.api.get("/api/arbitration").get("cases", [])
         except ApiError as exc:
-            self.show_message(exc.message)
+            self.cases.clear()
+            self.count.clear()
+            self.filter.setEnabled(False)
+            with QSignalBlocker(self.selector):
+                self.selector.clear()
+            for control in (self.selector, self.prev, self.next):
+                control.setEnabled(False)
+            self._message(f"暂时无法读取裁决：{exc.message}", retry=True)
             return
-        host = QWidget()
-        v = QVBoxLayout(host)
-        v.setContentsMargins(0, 4, 8, 8)
-        v.setSpacing(10)
-        if not cases:
-            v.addWidget(lbl("还没有裁决案例。作者对举报有异议时，可以在「个人主页 → 举报与反馈」里申请裁决。",
-                            "muted", wrap=True))
-        for case in cases:
-            v.addWidget(self._case_card(case))
-        v.addStretch(1)
-        set_scroll_content(self.scroll, host)
+        self.filter.setEnabled(True)
+        self.cases = {c["id"]: c for c in cases}
+        active = sum(c.get("status") == "voting" for c in cases)
+        self.count.setText(f"{active} 案评审中   ·   {len(cases) - active} 案已结案")
+        self._filter()
 
-    def _status_text(self, case: dict) -> str:
-        if case.get("status") == "voting":
-            dl = int(case.get("deadline_at") or 0)
-            remain = max(0, dl - int(time.time()))
-            if remain:
-                return f"评审中 · 还剩 {remain // 3600} 小时 {(remain % 3600) // 60} 分"
-            return "评审中 · 等待结算"
-        result = case.get("result") or ""
-        return "已结案：" + self.RESULT_LABEL.get(result, result or "已结案")
-
-    def _case_card(self, case: dict) -> QWidget:
-        card = QFrame()
-        card.setProperty("card", True)
-        cl = QVBoxLayout(card)
-        cl.setContentsMargins(18, 14, 18, 14)
-        cl.setSpacing(6)
-        head = QHBoxLayout()
-        head.addWidget(lbl(f"赛博判官 · 案例 #{case['id']} · 《{case.get('blueprint_title') or ''}》", "h2"))
-        head.addStretch(1)
-        head.addWidget(lbl(self._status_text(case), "muted"))
-        cl.addLayout(head)
-        cl.addWidget(lbl(f"作者：{case.get('blueprint_author') or '—'} · "
-                         f"举报人：{case.get('reporter_name') or '—'} · "
-                         f"{fmt_time(case.get('created_at'))}", "muted"))
-        if case.get("deadline_at") and case.get("status") == "voting":
-            cl.addWidget(lbl("投票截止：" + fmt_time(case.get("deadline_at")), "muted"))
-        if case.get("report_reason"):
-            cl.addWidget(lbl(f"举报理由：{case.get('report_reason')}", "muted", wrap=True))
-        if case.get("report_detail"):
-            cl.addWidget(lbl(f"举报说明：{case.get('report_detail')}", "muted", wrap=True))
-        appeal = (case.get("appeal_text") or "").strip()
-        cl.addWidget(lbl("作者申诉：" + (appeal or "（作者没写申诉）"), "muted", wrap=True))
-        row = QHBoxLayout()
-        row.addWidget(link_button("查看被举报的蓝图", lambda i=int(case["blueprint_id"]): self.w.open_detail(i)))
-        if case.get("new_blueprint_id"):
-            row.addWidget(link_button("查看作者的新版本",
-                                      lambda i=int(case["new_blueprint_id"]): self.w.open_detail(i)))
-        row.addWidget(button("下载被举报版本…", "ghost",
-                             lambda i=int(case["blueprint_id"]): self._save_bp(i)))
-        if case.get("new_blueprint_id"):
-            row.addWidget(button("下载新版本…", "ghost",
-                                 lambda i=int(case["new_blueprint_id"]): self._save_bp(i)))
-        row.addStretch(1)
-        cl.addLayout(row)
-        cl.addWidget(lbl(f"判官 {case.get('juror_count', 0)} 人 / 需要 11 人；"
-                         f"加权票：举报成立 {case.get('problem_weight', 0)} · "
-                         f"举报不成立 {case.get('ok_weight', 0)}", "muted"))
-
-        votes = case.get("votes") or []
-        me_id = (self.w.user or {}).get("id")
-        myv = next((x for x in votes if x.get("user_id") == me_id), None)
-        involved = bool(me_id and (me_id == case.get("author_id") or me_id == case.get("reporter_id")))
-        if case.get("status") == "voting":
-            if not self.w.user:
-                cl.addWidget(lbl("登录后可以当赛博判官：投票 + 写判词。", "muted"))
-            elif involved:
-                cl.addWidget(lbl("你是这个案例的当事人（作者 / 举报人），可以看和下载，但不能投票。", "muted"))
-            else:
-                vote_row = QHBoxLayout()
-                comment = QLineEdit()
-                comment.setPlaceholderText("写判词：你为什么觉得举报成立 / 不成立？")
-                comment.setMaximumWidth(460)
-                vote_row.addWidget(comment)
-                vote_row.addWidget(button("举报成立（蓝图有问题）", "danger",
-                                          lambda: self._vote(case, 1, comment.text())))
-                vote_row.addWidget(button("举报不成立（蓝图没问题）", "ghost",
-                                          lambda: self._vote(case, -1, comment.text())))
-                vote_row.addStretch(1)
-                cl.addLayout(vote_row)
-                if myv:
-                    cl.addWidget(lbl(("你投了：" + ("举报成立" if int(myv.get("vote", 0)) > 0
-                                                   else "举报不成立")
-                                      + (" · 权重 10 票" if int(myv.get("weight", 1)) == 10 else "")
-                                      + "（截止前可以改票）"), "muted"))
-        for vv in votes:
-            if not (vv.get("comment") or "").strip():
-                continue
-            lvl = int(vv.get("user_level") or 5)
-            title = self.w.level_names.get(lvl, str(lvl))
-            extra = " · 10 票" if int(vv.get("weight", 1)) == 10 else ""
-            cl.addWidget(lbl(f"判官 {sponsor_name_html(vv.get('user_name') or '', bool(vv.get('sponsor_active')))}"
-                             f"【{_html_escape(title)}{extra}】：{_html_escape(vv.get('comment') or '')}",
-                             "muted", wrap=True, rich=True))
-        if case.get("status") == "voting" and self.w.user and permissions.is_admin(self.w.user):
-            ar = QHBoxLayout()
-            ar.addStretch(1)
-            ar.addWidget(button("管理员：立即按现有票数结案", "ghost",
-                               lambda: self._admin_settle(case)))
-            cl.addLayout(ar)
-        return card
-
-    def _vote(self, case: dict, vote: int, comment: str) -> None:
-        if not self.w.ensure_login():
+    def _filter(self) -> None:
+        mode = self.filter.currentIndex()
+        target, self._target = self._target, None
+        uid = (self.w.user or {}).get("id")
+        with QSignalBlocker(self.selector):
+            self.selector.clear()
+            for case in self.cases.values():
+                active = case.get("status") == "voting"
+                if (mode == 1 and not active) or (mode == 2 and active):
+                    continue
+                if mode == 3 and not (uid and (uid in (case.get("author_id"), case.get("reporter_id"))
+                                              or any(v["user_id"] == uid for v in case.get("votes", [])))):
+                    continue
+                name = case.get("blueprint_title") or case.get("title") or "未命名蓝图"
+                self.selector.addItem(f"#{case['id']}   ·   {name}", case["id"])
+            index = self.selector.findData(target or self.case_id or -1)
+            if index < 0 and target is None and self.selector.count():
+                index = 0
+            self.selector.setCurrentIndex(index)
+        if target is not None and index < 0:
+            self.case_id = None
+            self.prev.setEnabled(False)
+            self.next.setEnabled(False)
+            self.selector.setEnabled(bool(self.selector.count()))
+            self._message(f"未找到裁决 #{target}，请核对反馈记录或选择其他案件。")
             return
-        try:
-            self.w.api.post(f"/api/arbitration/{case['id']}/vote",
-                            {"vote": vote, "comment": comment})
-        except ApiError as exc:
-            QMessageBox.warning(self, "没投上", exc.message)
+        self._select()
+
+    def _select(self) -> None:
+        from .arbitration import CasePanel
+
+        index = self.selector.currentIndex()
+        self.prev.setEnabled(index > 0)
+        self.next.setEnabled(0 <= index < self.selector.count() - 1)
+        self.selector.setEnabled(index >= 0)
+        selected = self.selector.currentData()
+        if selected is None:
+            self._message("当前筛选下没有案件。" if self.cases else
+                          "还没有裁决。作者可从「个人主页 → 举报与反馈」对收到的举报申请裁决。")
             return
-        pos = self.scroll.verticalScrollBar().value()
-        self.refresh()
+        pos = self.scroll.verticalScrollBar().value() if selected == self.case_id else 0
+        self.case_id = selected
+        case = self.cases[selected]
+        if case.get("status") != "voting":
+            self._drafts.pop(selected, None)
+        draft = self._drafts.setdefault(selected, {})
+        panel = CasePanel(self.w, case, draft, self._save_bp, self._changed)
+        set_scroll_content(self.scroll, panel)
         self.scroll.verticalScrollBar().setValue(pos)
 
-    def _admin_settle(self, case: dict) -> None:
-        if QMessageBox.question(self, "立即结案", "按现有票数结案（测试 / 人工介入用）？") != QMessageBox.Yes:
-            return
-        try:
-            self.w.api.post(f"/api/admin/arbitration/{case['id']}/settle", {})
-        except ApiError as exc:
-            QMessageBox.warning(self, "结不了案", exc.message)
-            return
+    def _changed(self, settled=False) -> None:
+        if settled:
+            with QSignalBlocker(self.filter):
+                self.filter.setCurrentIndex(0)
         self.refresh()
 
     def _save_bp(self, bp_id: int) -> None:
         try:
             bp = self.w.api.blueprint(bp_id)
         except ApiError as exc:
-            QMessageBox.warning(self, "下载失败", exc.message)
+            QMessageBox.warning(self, "下载失败", literal_text(exc.message))
             return
         _save_blueprint_as(self, bp_id, bp, "保存裁决蓝图")
 
-    def show_message(self, text: str) -> None:
+    def _message(self, text: str, retry=False) -> None:
         host = QWidget()
-        lay = QVBoxLayout(host)
-        lay.setContentsMargins(0, 40, 0, 0)
-        lab = lbl(text, "muted", wrap=True)
-        lab.setAlignment(Qt.AlignCenter)
-        lay.addWidget(lab)
+        column = QVBoxLayout(host)
+        column.addStretch()
+        message = lbl(text, "muted", wrap=True)
+        message.setAlignment(Qt.AlignCenter)
+        column.addWidget(message)
+        if retry:
+            column.addWidget(button("重新加载", "ghost", self.refresh), 0, Qt.AlignCenter)
+        column.addStretch()
         set_scroll_content(self.scroll, host)
 
 
@@ -3859,7 +4020,12 @@ class SettingsPage(QWidget):
 
         self._account_controls(v)
 
-        if getattr(self.w.backend, "local_enabled", True):
+        if origin := _remote_origin(self.w):
+            data = self._section(v, "远程蓝图库")
+            self._path(data, "服务器地址", origin)
+            data.addWidget(lbl("账号、订阅、收藏和已开启的浏览记录保存在服务器。投稿草稿和单位偏好保存在这台电脑。"
+                               "远程模式不自动同步游戏目录，也不提供本机迁移和插件安装。", "muted", wrap=True))
+        elif getattr(self.w.backend, "local_enabled", True):
             data = self._section(v, "本机数据")
             self._path(data, "蓝图库目录", str(self.w.data_dir))
             data.addWidget(lbl("当前蓝图库包含 SQLite 数据库和 uploads 原件目录。", "muted", wrap=True))
@@ -3887,7 +4053,7 @@ class SettingsPage(QWidget):
         al = self._section(column, "账号")
         if not u:
             al.addWidget(lbl("登录后可修改个人资料和密码。", "muted"))
-            al.addWidget(button("登录 / 注册", "primary", self.w.open_login), 0, Qt.AlignLeft)
+            al.addWidget(button(_login_label(self.w), "primary", self.w.open_login), 0, Qt.AlignLeft)
             return
         user_row = QHBoxLayout()
         user_row.addWidget(lbl(f"@{u.get('username', '')} · {self.w.level_name_of(u)}", "muted"))
@@ -3948,8 +4114,9 @@ class SettingsPage(QWidget):
         newp.setPlaceholderText("新密码（至少 6 位）")
         row.addWidget(button("修改密码", "ghost", lambda: self._change_password(oldp, newp, newp2)))
         al.addLayout(row)
-        al.addWidget(lbl("修改密码会让其他设备退出登录。本机勾选「记住登录状态」后最多保留 30 天，切换账号请先退出登录。",
-                         "muted", wrap=True))
+        session_note = ("关闭程序后，下次连接远程库需要重新登录。" if _remote_origin(self.w)
+                        else "本机勾选「记住登录状态」后最多保留 30 天，切换账号请先退出登录。")
+        al.addWidget(lbl("修改密码会让其他设备退出登录。" + session_note, "muted", wrap=True))
 
     def _refresh_local(self) -> None:
         if self._local is None:
@@ -4292,6 +4459,9 @@ class BlueprintEditDialog(QDialog):
         self.desc = QPlainTextEdit(bp.get("description") or "")
         self.desc.setMinimumHeight(120)
         form.addRow("标题", self.title)
+        self.equivalent = EquivalentEdit(self.title, bp) if bp.get("kind") == "dyson_sphere" else None
+        if self.equivalent is not None:
+            form.addRow("戴森球当量（可选）", self.equivalent)
         form.addRow("作者", self.author)
         form.addRow("分类路径", self.category)
         form.addRow("标签（逗号分隔）", self.tags)
@@ -4305,8 +4475,13 @@ class BlueprintEditDialog(QDialog):
         row.addWidget(button("保存", "primary", self.accept))
         v.addLayout(row)
 
+    def accept(self) -> None:
+        if self.equivalent is None or self.equivalent.valid():
+            super().accept()
+
     def values(self) -> dict:
         return {
+            **(self.equivalent.changes() if self.equivalent is not None else {}),
             "title": self.title.text().strip(),
             "author_name": self.author.text().strip(),
             "category_path": self.category.text().strip(),
@@ -5052,7 +5227,7 @@ class LoginDialog(QDialog):
         super().__init__(window)
         self.w = window
         self.user = None
-        self.setWindowTitle("登录 / 注册")
+        self.setWindowTitle(_login_label(window))
         self.setModal(True)
         self.setMinimumWidth(460)
 
@@ -5063,12 +5238,21 @@ class LoginDialog(QDialog):
         self.err = lbl("", "err", wrap=True)
         self.err.setVisible(False)
 
-        if window.needs_setup:
+        origin = _remote_origin(window)
+        if origin:
+            root.addWidget(lbl("远程蓝图库", "h2"))
+            address = lbl(origin, "path", wrap=True)
+            address.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            root.addWidget(address)
+            root.addWidget(lbl("请核对地址后再输入账号密码。关闭程序后需重新登录，会话失效时请退出账号后再登录。", "muted", wrap=True))
+
+        if window.needs_setup and not origin:
             self._build_setup(root)
         else:
             tabs = QTabWidget()
             tabs.addTab(self._build_login(), "登录")
-            tabs.addTab(self._build_register(), "注册")
+            if not origin or getattr(window.api, "allow_registration", False):
+                tabs.addTab(self._build_register(), "注册")
             root.addWidget(tabs)
         root.addWidget(self.err)
 
@@ -5126,8 +5310,9 @@ class LoginDialog(QDialog):
         form.addRow("密码", self.login_password)
         v.addLayout(form)
         self.remember = QCheckBox("记住登录状态（下次打开不用重新输入）")
-        self.remember.setChecked(True)
+        self.remember.setChecked(not _remote_origin(self.w))
         v.addWidget(self.remember)
+        self.remember.setVisible(not _remote_origin(self.w))
         v.addWidget(button("登录", "primary", self._do_login))
         self.login_password.returnPressed.connect(self._do_login)
         return w
@@ -5135,7 +5320,7 @@ class LoginDialog(QDialog):
     def _do_login(self) -> None:
         try:
             r = self.w.api.login(self.login_username.text().strip(), self.login_password.text(),
-                                 remember=self.remember.isChecked())
+                                 remember=not _remote_origin(self.w) and self.remember.isChecked())
             self.user = r["user"]
             self.accept()
         except ApiError as exc:

@@ -15,6 +15,7 @@ import threading
 import time
 from contextlib import ExitStack
 from pathlib import Path
+from types import SimpleNamespace
 
 from PySide6.QtCore import QSignalBlocker, QThreadPool, Qt, QTimer, qVersion
 from PySide6.QtTest import QTest
@@ -25,7 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dspm.auth import hash_password
 from dspm.config import save_local_config
 from dspm.desktop.api import ApiClient
-from dspm.desktop.app import MainWindow
+from dspm.desktop.app import LoginDialog, MainWindow
+from dspm.desktop.main import remote_data_dir
 from dspm.desktop.library import LibraryPanel
 from dspm.desktop.theme import apply_theme, asset_path
 from dspm.desktop.widgets import BlueprintCard
@@ -324,6 +326,147 @@ def exercise(window, uid, people, output, shell_links, checks):
     require(personal.recording.isChecked(), "History disabled for new account")
     snapshot("05-history")
 
+    store = window.backend.store
+    for index, title in enumerate(("光帆轨道--42", "星环一期", "极轨双环--86"), 10):
+        store.insert_blueprint({"fingerprint": f"{index:064x}", "kind": "dyson_sphere", "title": title,
+                                "author_id": uid, "uploader_id": uid, "author_name": SAMPLE_NAME,
+                                "price": 0, "category": "单层"})
+    click(sidebar.nav_buttons["catalog"])
+    ready(catalog)
+    click(catalog.kind_buttons["dyson_sphere"])
+    ready(catalog)
+    combo = catalog.equivalent_combo
+    require(combo.findData("42") >= 0 and combo.findData("unknown") >= 0, "Missing sphere facets")
+    combo.setCurrentIndex(combo.findData("42"))
+    ready(catalog)
+    cards = catalog.scroll.widget().findChildren(BlueprintCard)
+    require(len(cards) == 1 and cards[0].bp.get("dyson_equivalent") == 42, "Wrong sphere filter")
+    snapshot("06-equivalent")
+    click(cards[0])
+    ready(window.detail_page)
+    require(window.detail_page._bp.get("dyson_equivalent_source") == "title", "Missing sphere metadata")
+    snapshot("06-equivalent-detail")
+
+    author, reporter = people["following"].values()
+    judge = next(iter(people["followers"].values()))
+    bid = store.insert_blueprint({"fingerprint": f"{20:064x}", "title": "引力矩阵 · 每分钟 1200",
+                                  "author_id": author, "uploader_id": author,
+                                  "author_name": store.get_user(author)["display_name"]})
+    case_report = store.create_report(store.get_user(reporter), bid, "产量与标注不符",
+                                      "满载测试 10 分钟，输出约 960 个/分，未达到标注的 1,200 个/分。")
+    case = store.create_arbitration(case_report["id"], store.get_user(author),
+                                    "标注产量按满级增产剂计算，未喷涂时会低于标注值。")
+    cid = case["id"]
+    store.vote_arbitration(cid, store.get_user(judge), 1, "复测后确认原说明里缺少增产条件。")
+    store.comment_arbitration(cid, reporter, "已补测，切换增产剂后达到标注产量。")
+    court = window.arbitration_page
+    court.open_case(cid)
+    ready(court)
+    require(court.case_id == cid and court.cases[cid]["comment_count"] == 1, "Missing case discussion")
+    snapshot("07-arbitration")
+    bar = court.scroll.verticalScrollBar()
+    bar.setValue(bar.maximum())
+    snapshot("07-discussion")
+    click("投票理由")
+    require(any(x.isVisible() and "复测后确认" in x.text() for x in court.scroll.widget().findChildren(QLabel)),
+            "Vote reasons did not open")
+    snapshot("07-votes")
+    store.admin_close_arbitration(cid)
+    court.open_case(cid)
+    ready(court)
+    require(court.cases[cid]["status"] == "void", "One vote cannot meet the quorum")
+    court.scroll.verticalScrollBar().setValue(0)
+    snapshot("07-settled")
+
+    store.update_user(uid, points=1000)
+    window.set_user(window.api.me()["user"])
+    window.show_page("wallet")
+    page = window.wallet_page
+    ready(page)
+    tile = page.findChild(QPushButton, "shopPreview_frame_orbit")
+    require(tile is not None, "Avatar frame missing from shop")
+    click(tile)
+    action = page.findChild(QPushButton, "shopAction_frame_orbit")
+    require(action is not None and store.get_user(uid)["points"] == 1000, "Preview charged points")
+    reach(action)
+    snapshot("08-shop")
+    for code in ("frame_orbit", "border_gold", "effect_aurora", "title_traveler"):
+        window.api.post("/api/shop/buy", {"code": code})
+        window.api.post("/api/shop/equip", {"code": code})
+    window.set_user(window.api.me()["user"])
+    require(len(window.user["equipped"]) == 4, "Missing equipment after reloading account")
+    window.show_page("me")
+    ready(profile)
+    snapshot("08-equipped")
+    catalog.reset_filters(refresh=False)
+    window.show_page("catalog")
+    ready(catalog)
+    snapshot("08-borders")
+    require(not dialogs, f"Unexpected dialog: {dialogs}")
+    guard.stop()
+
+
+def exercise_remote(root, output, checks):
+    """独立的服务端和客户端目录，原生窗口经 HTTP 登录，无共享 Store。"""
+    from dspm.store import Store
+
+    data = root / "service"
+    secret = secrets.token_urlsafe()
+    db = Store(data / "dspm.db")
+    uid = db.create_user("owner", hash_password(secret), "远程管理员", role="admin")
+    db.insert_blueprint({"fingerprint": "f" * 64, "title": "远程样例 · 光帆产线",
+                         "author_id": uid, "uploader_id": uid, "author_name": "远程管理员"})
+    server = create_server(data, host="127.0.0.1", port=0, remote=True)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        api = ApiClient(f"http://127.0.0.1:{server.server_port}", remote=True)
+        client = remote_data_dir(root / "client", api.base)
+        backend = SimpleNamespace(local_enabled=False, remote=True, stop=api.close)
+        window = MainWindow(api, backend, client)
+        try:
+            window.resize(1120, 720)
+            window.show()
+            dlg = LoginDialog(window)
+            dlg.show()
+            QTest.qWait(100)
+            require(not dlg.remember.isVisible() and not window.needs_setup, "Unsafe remote login options")
+            require(dlg.grab().save(str(output / "09-login.png")), "Remote login screenshot")
+            checks.append("09-login")
+            dlg.login_username.setText("owner")
+            dlg.login_password.setText(secret)
+            QTest.keyClick(dlg.login_password, Qt.Key_Return)
+            require(dlg.user and dlg.user["id"] == uid, "Remote login failed")
+            window.set_user(dlg.user)
+            dlg.deleteLater()
+            window.show_page("catalog")
+            deadline = time.monotonic() + 12
+            while window.catalog_page.request.loading:
+                require(time.monotonic() < deadline, "Remote catalog timeout")
+                QApplication.processEvents()
+                time.sleep(0.005)
+            QTest.qWait(100)
+            cards = window.catalog_page.scroll.widget().findChildren(BlueprintCard)
+            require(len(cards) == 1 and cards[0].bp["title"].startswith("远程样例"), "Remote catalog missing")
+            window.show_page("settings")
+            QTest.qWait(100)
+            fields = {e.accessibleName(): e.text() for e in window.settings_page.findChildren(QLineEdit)}
+            require(fields.get("服务器地址") == api.base and "游戏目录" not in fields, "Local controls exposed")
+            require(window.grab().save(str(output / "09-remote.png")), "Remote settings screenshot")
+            checks.append("09-remote")
+            window.logout()
+            require(not api.me()["user"] and not (client / "dspm.db").exists()
+                    and not list(client.glob("*cookies*")), "Remote session or local library survived")
+            checks.append("remote-login-catalog-logout")
+        finally:
+            window.close()
+            QThreadPool.globalInstance().waitForDone(10000)
+    finally:
+        server.app.stop()
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
 
 def run_ui(data, args, checks):
     # 明确指定测试目录，设置页不必查找玩家的游戏安装位置或蓝图目录。
@@ -384,6 +527,7 @@ def main():
                 check_exe(args.exe, root / "packaged")
                 report["passed"].append("packaged-exe")
             run_ui(root / "data", args, report["passed"])
+            exercise_remote(root, args.output, report["passed"])
             report["complete"] = True
     finally:
         (args.output / "checks.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")

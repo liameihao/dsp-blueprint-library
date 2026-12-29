@@ -14,8 +14,8 @@ def fetch_catalog(api, filters: dict, page: int, view_id):
     views = api.get("/api/tag-views")["views"]
     # 切换类型、关键词或移除自定义标签后，失效的条件不能继续影响结果。
     for field, options in (("category_path", "categories"), ("version_family", "versions"),
-                           ("product", "products")):
-        if filters[field] and not any(x["name"] == filters[field] for x in facets.get(options) or []):
+                           ("product", "products"), ("dyson_equivalent", "dyson_equivalents")):
+        if filters.get(field) and not any(x["name"] == filters[field] for x in facets.get(options) or []):
             filters[field] = ""
     if view_id is not None and not any(v["id"] == view_id for v in views):
         filters["tag"] = filters["without_tag"] = ""
@@ -30,6 +30,8 @@ def fetch_catalog(api, filters: dict, page: int, view_id):
 
 def fetch_detail(api, bp_id: int):
     bp = api.blueprint(bp_id)
+    if getattr(api, "remote", False) is True:
+        return bp, None
     try:
         local = api.get("/api/local/status")
     except ApiError:

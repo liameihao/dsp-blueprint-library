@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import personal
+from .equivalent import equivalent_fields, equivalent_filter, title_equivalent
 from .kinds import kind_label
 from .profiles import NicknameError, nickname
 from .permissions import can_edit_blueprint, is_admin, level_of
@@ -108,6 +109,8 @@ CREATE TABLE IF NOT EXISTS blueprints (
     size_bytes      INTEGER NOT NULL DEFAULT 0,
     original_author TEXT NOT NULL DEFAULT '',
     kind            TEXT NOT NULL DEFAULT 'factory',
+    dyson_equivalent INTEGER,
+    dyson_equivalent_source TEXT,
     price           INTEGER NOT NULL DEFAULT 1,
     final_product   TEXT NOT NULL DEFAULT '',
     per_minute      REAL NOT NULL DEFAULT 0,
@@ -190,6 +193,18 @@ CREATE TABLE IF NOT EXISTS arbitration_votes (
     updated_at     INTEGER NOT NULL,
     PRIMARY KEY (case_id, user_id)
 );
+CREATE TABLE IF NOT EXISTS arbitration_comments (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    case_id        INTEGER NOT NULL,
+    user_id        INTEGER NOT NULL,
+    user_name      TEXT NOT NULL,
+    user_level     INTEGER NOT NULL,
+    text           TEXT NOT NULL,
+    request_id     TEXT,
+    created_at     INTEGER NOT NULL,
+    UNIQUE (case_id, user_id, request_id)
+);
+CREATE INDEX IF NOT EXISTS idx_arbitration_comments_case ON arbitration_comments(case_id, id);
 CREATE TABLE IF NOT EXISTS tag_views (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     name       TEXT NOT NULL,
@@ -358,6 +373,23 @@ class Store:
             c.execute("ALTER TABLE blueprints ADD COLUMN kind TEXT NOT NULL DEFAULT 'factory'")
         if "category_path" not in bcols:
             c.execute("ALTER TABLE blueprints ADD COLUMN category_path TEXT NOT NULL DEFAULT ''")
+        if "dyson_equivalent" not in bcols:
+            c.execute("ALTER TABLE blueprints ADD COLUMN dyson_equivalent INTEGER")
+        if "dyson_equivalent_source" not in bcols:
+            c.execute("ALTER TABLE blueprints ADD COLUMN dyson_equivalent_source TEXT")
+            # 兼容只存过数值的库。没有来源可供判断时，优先保留已有记录。
+            c.execute("UPDATE blueprints SET dyson_equivalent_source='manual'"
+                      " WHERE kind='dyson_sphere' AND dyson_equivalent IS NOT NULL")
+        # 也处理旧客户端后来新增、改名的图，含已下架记录。仅变更当量，不触碰原件和时间戳。
+        pending = []
+        for row in c.execute("SELECT id,title,dyson_equivalent,dyson_equivalent_source FROM blueprints"
+                             " WHERE kind='dyson_sphere' AND dyson_equivalent_source IS NOT 'manual'"):
+            value, source = title_equivalent(row["title"])
+            if (value, source) != (row["dyson_equivalent"], row["dyson_equivalent_source"]):
+                pending.append((value, source, row["id"]))
+        if pending:
+            c.executemany("UPDATE blueprints SET dyson_equivalent=?,dyson_equivalent_source=? WHERE id=?",
+                          pending)
         # v0.4：权限等级 / 作者认领
         if "level" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN level INTEGER NOT NULL DEFAULT 5")
@@ -721,12 +753,17 @@ class Store:
         return dict(r) if r else None
 
     def insert_blueprint(self, data: dict) -> int:
+        try:
+            value, source = equivalent_fields(data.get("kind", "factory"), data.get("title", ""),
+                                              data.get("dyson_equivalent"))
+        except ValueError as exc:
+            raise StoreError(str(exc)) from exc
         cols = (
             "fingerprint", "title", "author_name", "author_id", "uploader_id", "description",
             "category", "category_path", "tags", "file_name", "game_version", "data_version", "header_version",
             "buildings", "bounds", "size_bytes", "original_author", "kind", "price",
             "final_product", "per_minute", "inputs_json", "outputs_json", "status",
-            "created_at", "updated_at",
+            "created_at", "updated_at", "dyson_equivalent", "dyson_equivalent_source",
         )
         now = _now()
         values = [
@@ -740,7 +777,7 @@ class Store:
             data.get("original_author", ""), data.get("kind", "factory"), data.get("price", 1),
             data.get("final_product", ""), float(data.get("per_minute", 0) or 0),
             data.get("inputs_json", "[]"), data.get("outputs_json", "[]"),
-            data.get("status", "published"), now, now,
+            data.get("status", "published"), now, now, value, source,
         ]
         try:
             with self.conn() as c:
@@ -834,12 +871,23 @@ class Store:
             d["per_minute"] = _legacy_rate(d.get("per_minute"))
             d["outputs"] = _outputs_of(d)
             out.append(d)
-        # 赞助者标只挂“作者”本人；佚名不能因为上传者是赞助者就冒出一个标。
+        # 只读本页作者的公开展示信息。代传、佚名作品不能显示上传者的标志或装扮。
+        from . import economy
+        author_ids = list({d["author_id"] for d in out if d.get("author_id")})
+        authors = {}
         with self.conn() as c:
-            sponsors = {r[0] for r in c.execute("SELECT id FROM users WHERE sponsor_since>0")}
+            # 未分页的订阅清单也可能经过这里，分批避开旧版 SQLite 的参数上限。
+            for start in range(0, len(author_ids), 900):
+                ids = author_ids[start:start + 900]
+                marks = ",".join("?" * len(ids))
+                for r in c.execute(f"SELECT id, sponsor_since>0 AS sponsor, equipped FROM users"
+                                   f" WHERE id IN ({marks})", ids):
+                    border = economy.equipped_of(dict(r)).get("blueprint_border")
+                    authors[r["id"]] = (bool(r["sponsor"]), border if border in economy.BLUEPRINT_BORDERS else "")
         for d in out:
             aname = (d.get("author_name") or "").strip()
-            d["author_sponsor_active"] = aname not in ("", "佚名") and d.get("author_id") in sponsors
+            author = d.get("author_id") if aname not in ("", "佚名") else None
+            d["author_sponsor_active"], d["author_blueprint_border"] = authors.get(author, (False, ""))
         return out
 
     def get_blueprint(self, blueprint_id: int, viewer_id: int | None = None) -> dict | None:
@@ -855,8 +903,23 @@ class Store:
                         author: str = "", owner_id: int | None = None,
                         author_id: int | None = None, page: int = 1, page_size: int = 24,
                         viewer_id: int | None = None, include_hidden: bool = False,
-                        uploader_id: int | None = None) -> dict:
+                        uploader_id: int | None = None, dyson_equivalent: str = "") -> dict:
         where, args = _catalog_filters(q, kind, include_hidden)
+        try:
+            equivalent = equivalent_filter(dyson_equivalent)
+        except ValueError as exc:
+            raise StoreError(str(exc)) from exc
+        if equivalent:
+            where.append("kind='dyson_sphere'")
+            if equivalent == "known":
+                where.append("dyson_equivalent IS NOT NULL")
+            elif equivalent == "unknown":
+                where.append("dyson_equivalent IS NULL")
+            elif equivalent == "overflow":
+                where.append("dyson_equivalent_source='overflow'")
+            else:
+                where.append("dyson_equivalent=?")
+                args.append(int(equivalent))
         if category:
             where.append("category=?")
             args.append(category)
@@ -916,16 +979,29 @@ class Store:
             if k in allowed:
                 sets.append(f"{k}=?")
                 args.append(v)
-        if not sets:
+        recalculate = bool({"title", "kind", "dyson_equivalent"}.intersection(fields))
+        if not sets and not recalculate:
             return
-        sets.append("updated_at=?")
-        args.append(_now())
-        args.append(blueprint_id)
         with self.conn() as c:
-            if "author_id" in fields:
+            if recalculate or "author_id" in fields:
                 c.execute("BEGIN IMMEDIATE")
-                previous = c.execute("SELECT author_id FROM blueprints WHERE id=?",
-                                     (blueprint_id,)).fetchone()
+                previous = c.execute("SELECT author_id,kind,title,dyson_equivalent_source"
+                                     " FROM blueprints WHERE id=?", (blueprint_id,)).fetchone()
+                if not previous:
+                    return
+                # 旧客户端只改标题时，不要覆盖另一客户端保存的手填值。
+                kind = fields.get("kind", previous["kind"])
+                if recalculate and ("dyson_equivalent" in fields or kind != previous["kind"]
+                                    or previous["dyson_equivalent_source"] != "manual"):
+                    try:
+                        value, source = equivalent_fields(kind, fields.get("title", previous["title"]),
+                                                          fields.get("dyson_equivalent"))
+                    except ValueError as exc:
+                        raise StoreError(str(exc)) from exc
+                    sets.extend(("dyson_equivalent=?", "dyson_equivalent_source=?"))
+                    args.extend((value, source))
+            sets.append("updated_at=?")
+            args.extend((_now(), blueprint_id))
             c.execute(f"UPDATE blueprints SET {', '.join(sets)} WHERE id=?", args)
             if "author_id" in fields and previous and previous[0] != fields["author_id"]:
                 self._update_author_exp(c, user_id=previous[0])
@@ -949,7 +1025,7 @@ class Store:
         with self.conn() as c:
             rows = c.execute(
                 "SELECT category, category_path, game_version, kind, tags, final_product,"
-                " per_minute, outputs_json"
+                " per_minute, outputs_json, dyson_equivalent, dyson_equivalent_source"
                 " FROM blueprints WHERE "
                 + " AND ".join(where), args).fetchall()
 
@@ -959,9 +1035,18 @@ class Store:
         kinds: dict[str, int] = {}
         tag_counts: dict[str, int] = {}
         product_counts: dict[str, int] = {}
+        equivalents: dict[int, int] = {}
+        unknown = overflow = 0
         for r in rows:
             kind_val = r["kind"] or "factory"
             kinds[kind_val] = kinds.get(kind_val, 0) + 1
+            if kind_val == "dyson_sphere":
+                value = r["dyson_equivalent"]
+                if value is None:
+                    unknown += 1
+                    overflow += r["dyson_equivalent_source"] == "overflow"
+                else:
+                    equivalents[value] = equivalents.get(value, 0) + 1
             parts = _category_path(r["category_path"], r["category"]).split("/")
             top = parts[0]
             tops[top] = tops.get(top, 0) + 1
@@ -992,7 +1077,10 @@ class Store:
         products.sort(key=lambda x: (
             GROUP_ORDER.index(x["group"]) if x["group"] in GROUP_ORDER
             else (5 if x["group"] == "未分类" else 4), -x["count"], x["name"]))
+        groups = [("known", sum(equivalents.values())), ("unknown", unknown), ("overflow", overflow)]
+        groups.extend((str(value), count) for value, count in sorted(equivalents.items()))
         return {"categories": cats, "versions": vlist,
+                "dyson_equivalents": [{"name": name, "count": n} for name, n in groups if n],
                 "kinds": [{"name": k, "count": v} for k, v in
                           sorted(kinds.items(), key=lambda kv: (-kv[1], kv[0]))],
                 "tags": [{"name": k, "count": v} for k, v in
@@ -1136,6 +1224,7 @@ class Store:
 
     def list_feedback_for_user(self, user_id: int) -> dict:
         """作者收到的举报/反馈 + 我举报的进度（含新版本通知）。"""
+        self.settle_due_arbitrations()
         base = ("SELECT r.*, b.title AS blueprint_title, b.author_name AS blueprint_author,"
                 " b.kind AS blueprint_kind, b.author_id AS blueprint_author_id,"
                 " b.uploader_id AS blueprint_uploader_id, nb.title AS new_blueprint_title,"
@@ -1219,22 +1308,24 @@ class Store:
                 c.execute("UPDATE reports SET status='arbitration' WHERE id=?", (report_id,))
         return self.get_arbitration_case(cid) or {}
 
-    def _arb_case_dict(self, c, row) -> dict:
+    _ARB_CASE_SQL = (
+        "SELECT a.*, b.title AS blueprint_title, b.author_name AS blueprint_author,"
+        " nb.title AS new_blueprint_title, r.reason AS report_reason,"
+        " r.detail AS report_detail, r.reporter_id AS reporter_id, r.reporter_name AS reporter_name,"
+        " (SELECT COUNT(*) FROM arbitration_comments WHERE case_id=a.id) AS comment_count"
+        " FROM arbitration_cases a LEFT JOIN blueprints b ON b.id=a.blueprint_id"
+        " LEFT JOIN blueprints nb ON nb.id=a.new_blueprint_id"
+        " LEFT JOIN reports r ON r.id=a.report_id")
+
+    @staticmethod
+    def _arb_case_dict(c, row) -> dict:
         d = dict(row)
         votes = [dict(v) for v in c.execute(
-            "SELECT * FROM arbitration_votes WHERE case_id=? ORDER BY created_at, user_id",
+            "SELECT v.*, COALESCE(u.sponsor_since,0)>0 AS sponsor_active FROM arbitration_votes v"
+            " LEFT JOIN users u ON u.id=v.user_id WHERE v.case_id=? ORDER BY v.created_at, v.user_id",
             (d["id"],)).fetchall()]
-        vote_uids = {int(v["user_id"]) for v in votes}
-        sponsor_since = {}
-        if vote_uids:
-            marks = ",".join("?" for _ in vote_uids)
-            sponsor_since = {
-                int(r["id"]): int(r["sponsor_since"] or 0)
-                for r in c.execute(
-                    f"SELECT id, sponsor_since FROM users WHERE id IN ({marks})",
-                    tuple(vote_uids))}
         for v in votes:
-            v["sponsor_active"] = sponsor_since.get(int(v["user_id"]), 0) > 0
+            v["sponsor_active"] = bool(v["sponsor_active"])
         d["votes"] = votes
         d["juror_count"] = len(votes)
         d["problem_weight"] = sum(int(v.get("weight") or 1) for v in votes if int(v["vote"]) > 0)
@@ -1245,14 +1336,7 @@ class Store:
         self.settle_due_arbitrations()
         with self.conn() as c:
             c.execute("BEGIN")
-            row = c.execute(
-                "SELECT a.*, b.title AS blueprint_title, b.author_name AS blueprint_author,"
-                " nb.title AS new_blueprint_title, r.reason AS report_reason,"
-                " r.detail AS report_detail, r.reporter_id AS reporter_id,"
-                " r.reporter_name AS reporter_name"
-                " FROM arbitration_cases a LEFT JOIN blueprints b ON b.id=a.blueprint_id"
-                " LEFT JOIN blueprints nb ON nb.id=a.new_blueprint_id"
-                " LEFT JOIN reports r ON r.id=a.report_id WHERE a.id=?", (case_id,)).fetchone()
+            row = c.execute(self._ARB_CASE_SQL + " WHERE a.id=?", (case_id,)).fetchone()
             if not row:
                 return None
             return self._arb_case_dict(c, row)
@@ -1261,14 +1345,7 @@ class Store:
         self.settle_due_arbitrations()
         with self.conn() as c:
             c.execute("BEGIN")
-            rows = c.execute(
-                "SELECT a.*, b.title AS blueprint_title, b.author_name AS blueprint_author,"
-                " nb.title AS new_blueprint_title, r.reason AS report_reason,"
-                " r.detail AS report_detail, r.reporter_id AS reporter_id,"
-                " r.reporter_name AS reporter_name"
-                " FROM arbitration_cases a LEFT JOIN blueprints b ON b.id=a.blueprint_id"
-                " LEFT JOIN blueprints nb ON nb.id=a.new_blueprint_id"
-                " LEFT JOIN reports r ON r.id=a.report_id"
+            rows = c.execute(self._ARB_CASE_SQL +
                 " ORDER BY CASE WHEN a.status='voting' THEN 0 ELSE 1 END,"
                 " a.created_at DESC, a.id DESC").fetchall()
             return [self._arb_case_dict(c, r) for r in rows]
@@ -1323,7 +1400,7 @@ class Store:
         return self.get_arbitration_case(case_id) or {}
 
     def vote_arbitration(self, case_id: int, user: dict, vote: int, comment: str = "") -> dict:
-        if vote not in (1, -1):
+        if type(vote) is not int or vote not in (1, -1):
             raise StoreError("vote 只能是 1（有问题）或 -1（没问题）。")
         self.settle_due_arbitrations()
         with self.conn() as c:
@@ -1350,6 +1427,55 @@ class Store:
                 (case_id, user["id"], vote, weight, (comment or "")[:500],
                  voter["display_name"] or voter["username"] or "", lvl, now, now))
         return self.get_arbitration_case(case_id) or {}
+
+    def comment_arbitration(self, case_id: int, user_id: int, text: str,
+                            request_id: str | None = None) -> dict:
+        """讨论与投票分别记录。当事人可补充说明，不能借此增加评审人数。"""
+        if (not isinstance(text, str) or not 1 <= len(text.strip()) <= 500 or "\x00" in text
+                or any("\ud800" <= ch <= "\udfff" for ch in text)):
+            raise StoreError("讨论内容请填写 1～500 个有效字符。")
+        if request_id is not None and (not isinstance(request_id, str) or not 1 <= len(request_id) <= 64
+                                       or not request_id.isascii() or not request_id.isalnum()):
+            raise StoreError("发言标识无效，请重新发送。")
+        self.settle_due_arbitrations()
+        with self.conn() as c:
+            self._voting_case(c, case_id)
+            author = c.execute("SELECT id,username,display_name,level FROM users WHERE id=?",
+                               (user_id,)).fetchone()
+            if not author or level_of(dict(author)) == 6:
+                raise StoreError("请使用非游客账号登录后再参与讨论。")
+            text = text.strip()
+            if request_id:
+                previous = c.execute(
+                    "SELECT id,text FROM arbitration_comments WHERE case_id=? AND user_id=? AND request_id=?",
+                    (case_id, user_id, request_id)).fetchone()
+                if previous:
+                    if previous["text"] != text:
+                        raise StoreError("这次发言已经提交，不能用同一个标识修改内容。")
+                    return {"id": previous["id"], "created": False}
+            cur = c.execute(
+                "INSERT INTO arbitration_comments (case_id,user_id,user_name,user_level,text,request_id,created_at)"
+                " VALUES (?,?,?,?,?,?,?)",
+                (case_id, user_id, author["display_name"] or author["username"], author["level"],
+                 text, request_id, _now()))
+            return {"id": cur.lastrowid, "created": True}
+
+    def list_arbitration_comments(self, case_id: int, before: int | None = None) -> dict:
+        """按案号和发言编号向前翻页。并发新发言不会挤走下一页的内容。"""
+        with self.conn() as c:
+            c.execute("BEGIN")
+            if not c.execute("SELECT 1 FROM arbitration_cases WHERE id=?", (case_id,)).fetchone():
+                raise StoreError("没有这个裁决。")
+            sql = ("SELECT a.id,a.user_id,a.user_name,a.user_level,a.text,a.created_at,"
+                   " COALESCE(u.sponsor_since,0)>0 AS sponsor_active"
+                   " FROM arbitration_comments a LEFT JOIN users u ON u.id=a.user_id WHERE a.case_id=?")
+            args = [case_id]
+            if before is not None:
+                sql += " AND a.id<?"
+                args.append(before)
+            rows = c.execute(sql + " ORDER BY a.id DESC LIMIT 21", args).fetchall()
+            return {"items": [dict(r) for r in rows[:20]],
+                    "next_before": rows[19]["id"] if len(rows) > 20 else None}
 
     # ------------------------------------------------------------------- usage
 

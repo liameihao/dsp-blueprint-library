@@ -22,10 +22,17 @@ def _store(args) -> Store:
 
 
 def cmd_serve(args) -> int:
-    serve(get_data_dir(args.data_dir), host=args.host, port=args.port,
-          local_enabled=not args.no_local, auto_sync=not args.no_sync,
-          sync_interval=args.sync_interval, open_browser=args.open,
-          web_enabled=bool(args.web_ui))
+    try:
+        if args.remote and not args.data_dir:
+            raise ValueError("请用 --data-dir 明确指定服务端库，避免共享本机桌面库。")
+        serve(get_data_dir(args.data_dir), host=args.host, port=args.port,
+              local_enabled=not args.no_local, auto_sync=not args.no_sync,
+              sync_interval=args.sync_interval, open_browser=args.open,
+              web_enabled=bool(args.web_ui), remote=args.remote,
+              allow_registration=args.allow_registration)
+    except (ValueError, OSError) as exc:
+        print(f"服务启动失败：{exc}", file=sys.stderr)
+        return 2
     return 0
 
 
@@ -36,6 +43,8 @@ def cmd_desktop(args) -> int:
         argv += ["--data-dir", args.data_dir]
     if args.port:
         argv += ["--port", str(args.port)]
+    if args.server is not None:
+        argv += ["--server", args.server]
     return desktop_main(argv)
 
 
@@ -165,12 +174,16 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-local", action="store_true", help="关掉本机功能（纯服务端模式）")
     sp.add_argument("--no-sync", action="store_true", help="关掉后台自动同步")
     sp.add_argument("--web-ui", action="store_true", help="调试用：恢复旧网页界面（已退役）")
+    sp.add_argument("--remote", action="store_true", help="远程桌面 API，仅供本机 HTTPS 网关转发，需指定 --data-dir")
+    sp.add_argument("--allow-registration", action="store_true", help="允许远程客户端自行注册账号")
     sp.add_argument("--sync-interval", type=float, default=20.0)
     sp.set_defaults(func=cmd_serve)
 
     sp = sub.add_parser("desktop", help="打开桌面程序（推荐的用法）")
     sp.add_argument("--data-dir", default=None)
-    sp.add_argument("--port", type=int, default=0)
+    target = sp.add_mutually_exclusive_group()
+    target.add_argument("--port", type=int, default=0, help="本地服务端口")
+    target.add_argument("--server", help="只连接指定的 HTTPS 远程服务，回环测试可用 HTTP")
     sp.set_defaults(func=cmd_desktop)
 
     sp = sub.add_parser("init-admin", help="建一个管理员")

@@ -181,7 +181,12 @@ def make_emoji_pixmap(text: str, size: int = 18) -> QPixmap:
 
 
 def make_avatar_pixmap(user: dict | None, size: int = 40) -> QPixmap:
-    """用户头像：上传的 data URL / 3 个默认头像 / 没头像用名字首字。"""
+    """用户上传头像和三种默认头像共用同一层装扮。"""
+    from .cosmetics import frame_avatar
+    return frame_avatar(_portrait_pixmap(user, size), user)
+
+
+def _portrait_pixmap(user: dict | None, size: int) -> QPixmap:
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     av = str((user or {}).get("avatar") or "")
@@ -253,6 +258,7 @@ class _CardCover(QFrame):
         super().__init__()
         self.setObjectName("cover")
         self.setProperty("kind", kind)
+        self.border = bp.get("author_blueprint_border")
         self.setFixedHeight(132)
         self.image = QPixmap()
         preview = str(bp.get("preview") or "")
@@ -319,6 +325,9 @@ class _CardCover(QFrame):
         else:
             painter.drawPixmap(target, self.image, crop)
         painter.fillRect(target, shade)
+        if self.border:
+            from .cosmetics import draw_border
+            draw_border(painter, self.border, target)
         painter.end()
 
 
@@ -345,7 +354,6 @@ class BlueprintCard(QFrame):
         self.setFixedHeight(248)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
         self.setStyleSheet("""
-            QFrame#bpcard:focus { border-color: #74d8c7; }
             QLabel[kindchip="true"] { background: rgba(5, 21, 29, 230); font-weight: 600; }
         """)
 
@@ -356,27 +364,29 @@ class BlueprintCard(QFrame):
         root.addWidget(_CardCover(bp, kind, compare_button))
 
         body = QVBoxLayout()
-        body.setContentsMargins(14, 10, 14, 11)
+        body.setContentsMargins(14, 9, 14, 10)
         body.setSpacing(4)
         root.addLayout(body)
 
         title = ElidedLabel(bp.get("title") or "未命名蓝图")
-        title.setStyleSheet("font-size: 16px; font-weight: 600;")
+        title.setObjectName("blueprintTitle")
         self.setAccessibleName(f"{kind_label(kind)} · {title.full_text}")
         heading = QHBoxLayout()
+        heading.setSpacing(8)
         heading.addWidget(title, 1)
         price = int(bp.get("price", 1))
         cost = QLabel(f"{price} 积分" if price else "免费")
-        color = "#e7bb7b" if price else "#74d8c7"
-        cost.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {color};")
-        heading.addWidget(cost)
+        cost.setObjectName("blueprintPrice")
+        cost.setProperty("free", not price)
+        heading.addWidget(cost, 0, Qt.AlignVCenter)
         body.addLayout(heading)
 
         meta = QHBoxLayout()
+        meta.setSpacing(6)
         category = (bp.get("category_path") or bp.get("category") or "").replace("/", " › ")
         author = bp.get("author_name") or "佚名"
         byline = ElidedLabel(author + ("  ·  " + category if category else ""))
-        byline.setStyleSheet("font-size: 12px; color: #9cb5be;")
+        byline.setObjectName("blueprintByline")
         meta.addWidget(byline, 1)
         if bp.get("author_sponsor_active"):
             meta.addWidget(QLabel(sponsor_name_html("", True)))
@@ -386,16 +396,20 @@ class BlueprintCard(QFrame):
         body.addSpacing(3)
 
         stats = QHBoxLayout()
+        stats.setSpacing(8)
         count = bp.get("rating_count") or 0
         if count and bp.get("avg_rating") is not None:
-            rating = QLabel(f"<span style='color:#ffc857'>★</span> {float(bp['avg_rating']):.1f}"
-                            f" <span style='color:#9cb5be'>({_card_count(count)})</span>")
+            score = f"{float(bp['avg_rating']):.1f}"
+            rating = QLabel(f"<span style='color:#ffc857'>★</span> {score}"
+                            f" <span style='color:#a8c2ca'>({_card_count(count)})</span>")
             rating.setToolTip(f"{count} 人评分")
+            rating.setAccessibleName(f"{score} 星，{count} 人评分")
         else:
             rating = lbl("☆ 暂无评分", "muted")
+            rating.setAccessibleName("暂无评分")
+        rating.setObjectName("blueprintRating")
         rating.setStyleSheet("font-size: 12px;")
         stats.addWidget(rating)
-        stats.addStretch()
         used = bp.get("use_count", 0)
         usage = f"使用 {_card_count(used)}"
         full = f"使用 {used}"
@@ -403,10 +417,16 @@ class BlueprintCard(QFrame):
             buildings = bp.get("buildings", 0)
             usage += f"   建筑 {_card_count(buildings)}"
             full += f"   建筑 {buildings}"
-        values = lbl(usage, "small")
+        values = ElidedLabel(usage)
+        values.setObjectName("blueprintUsage")
+        values.setProperty("role", "small")
+        values.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         values.setToolTip(full)
-        stats.addWidget(values)
+        values.setAccessibleName(full)
+        stats.addWidget(values, 1)
         body.addLayout(stats)
+        self.setAccessibleDescription(
+            f"{byline.full_text}，{cost.text()}，{rating.accessibleName()}，{full}。按回车或空格查看详情。")
 
     def mouseReleaseEvent(self, event):
         if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):

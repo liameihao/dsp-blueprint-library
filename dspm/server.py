@@ -30,6 +30,7 @@ from .bpcheck import (
     inspect_mecha_bytes,
 )
 from .config import DEFAULT_PORT, load_local_config
+from .equivalent import DYSON_TITLE_LIMIT, equivalent_filter, manual_equivalent
 from .kinds import KINDS, KIND_EXT
 from .originals import ensure_original, read_original
 from .migrate import (
@@ -192,7 +193,8 @@ def _is_admin(u: dict | None) -> bool:
 
 class App:
     def __init__(self, data_dir: str | Path, *, local_enabled: bool = True, auto_sync: bool = True,
-                 sync_interval: float = 20.0, web_enabled: bool = False):
+                 sync_interval: float = 20.0, web_enabled: bool = False,
+                 remote: bool = False, allow_registration: bool = False):
         self.data_dir = Path(data_dir).expanduser().resolve()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.upload_dir = self.data_dir / "uploads"
@@ -223,9 +225,11 @@ class App:
             self.store.recompute_all_author_exp()
         except Exception:
             pass
-        self.local_enabled = bool(local_enabled)
-        self.auto_sync = bool(auto_sync)
-        self.web_enabled = bool(web_enabled)
+        self.remote = remote
+        self.allow_registration = not remote or allow_registration
+        self.local_enabled = bool(local_enabled) and not remote
+        self.auto_sync = bool(auto_sync) and not remote
+        self.web_enabled = bool(web_enabled) and not remote
         self.sync_interval = sync_interval
         self._stop = threading.Event()
         self._auto_sync_lock = threading.Lock()
@@ -315,8 +319,19 @@ def _int_arg(args: dict, name: str, default=None):
 # 账号
 # --------------------------------------------------------------------------- #
 
+def _issue_session(app: App, uid: int, expected_password_hash: str | None = None) -> str:
+    token = auth.new_session_token()
+    app.store.create_session(
+        uid, auth.remote_session_key(token) if app.remote else token,
+        ttl=auth.REMOTE_TTL if app.remote else auth.TOKEN_TTL,
+        expected_password_hash=expected_password_hash, login=True, activate=app.local_enabled)
+    return token
+
+
 @route("POST", r"/api/register")
 def api_register(app: App, req: dict):
+    if not app.allow_registration:
+        raise ApiError(403, "服务器未开放注册，请联系管理员创建账号。")
     b = req["body"]
     username = str(b.get("username", "")).strip()
     password = b.get("password", "")
@@ -333,8 +348,7 @@ def api_register(app: App, req: dict):
         uid = app.store.create_user(username, auth.hash_password(password), b.get("display_name", ""))
     except StoreError as exc:
         raise ApiError(400, str(exc)) from exc
-    token = auth.new_session_token()
-    app.store.create_session(uid, token, login=True, activate=app.local_enabled)
+    token = _issue_session(app, uid)
     app.store.audit(uid, "register", "open registration")
     return {"user": public_user(app.store.get_user(uid)), "token": token}
 
@@ -349,10 +363,8 @@ def api_login(app: App, req: dict):
     u = app.store.get_user_by_username(username)
     if not u or not auth.verify_password(password, u["password_hash"]):
         raise ApiError(401, "用户名或密码不对。")
-    token = auth.new_session_token()
     try:
-        app.store.create_session(u["id"], token, expected_password_hash=u["password_hash"],
-                                 login=True, activate=app.local_enabled and permissions.level_of(u) != 6)
+        token = _issue_session(app, u["id"], u["password_hash"])
     except StoreError as exc:
         raise ApiError(401, "账号已变化，请重新登录。") from exc
     return {"user": public_user(u), "token": token}
@@ -361,6 +373,8 @@ def api_login(app: App, req: dict):
 @route("POST", r"/api/setup")
 def api_setup(app: App, req: dict):
     """第一次用：库里一个用户都没有时，在网页上建第一个管理员。"""
+    if app.remote:
+        raise ApiError(403, "远程服务需要在服务器上先初始化管理员。")
     if app.store.count_users() > 0:
         raise ApiError(400, "已经初始化过了，直接登录。")
     b = req["body"]
@@ -377,8 +391,7 @@ def api_setup(app: App, req: dict):
                                     role="admin", level=1, require_empty=True)
     except StoreError as exc:
         raise ApiError(400, str(exc)) from exc
-    token = auth.new_session_token()
-    app.store.create_session(uid, token, login=True, activate=app.local_enabled)
+    token = _issue_session(app, uid)
     app.store.audit(uid, "setup", "first admin")
     return {"user": public_user(app.store.get_user(uid)), "token": token}
 
@@ -563,6 +576,28 @@ def api_claim_upload_invite(app: App, req: dict):
 # 蓝图广场 / 详情 / 投稿
 # --------------------------------------------------------------------------- #
 
+def _equivalent_query(args: dict) -> str:
+    try:
+        return equivalent_filter((args.get("dyson_equivalent") or [""])[0])
+    except ValueError as exc:
+        raise ApiError(400, "当量筛选请使用 known、unknown、overflow 或非负整数。") from exc
+
+
+def _equivalent_input(body: dict, kind: str) -> dict:
+    # 省略表示保留手填值，显式清空表示恢复按标题识别。写入原件之前先校验。
+    if "dyson_equivalent" not in body:
+        return {}
+    try:
+        value = manual_equivalent(body["dyson_equivalent"])
+    except ValueError as exc:
+        raise ApiError(400, str(exc)) from exc
+    if kind != "dyson_sphere":
+        if value is not None:
+            raise ApiError(400, "只有戴森球蓝图可以填写当量。")
+        return {}
+    return {"dyson_equivalent": value}
+
+
 @route("GET", r"/api/blueprints")
 def api_blueprints(app: App, req: dict):
     args = req["args"]
@@ -584,6 +619,7 @@ def api_blueprints(app: App, req: dict):
         tag=(args.get("tag") or [""])[0].strip(),
         without_tag=(args.get("without_tag") or [""])[0].strip(),
         product=(args.get("product") or [""])[0].strip(),
+        dyson_equivalent=_equivalent_query(args),
         kind=kind,
         author=(args.get("author") or [""])[0].strip(),
         author_id=_int_arg(args, "author_id", None),
@@ -799,11 +835,12 @@ def api_my_blueprint_edit(app: App, req: dict, id: str):
     if not permissions.can_edit_blueprint(u, bp):
         raise ApiError(403, "只能改自己的蓝图。")
     b = req["body"]
-    fields: dict = {}
+    fields = _equivalent_input(b, bp["kind"])
     if "title" in b:
         t = str(b.get("title") or "").strip()
-        if not t or len(t) > 200:
-            raise ApiError(400, "标题要 1~200 个字。")
+        limit = DYSON_TITLE_LIMIT if bp["kind"] == "dyson_sphere" else 200
+        if not t or len(t) > limit:
+            raise ApiError(400, f"标题要 1~{limit} 个字。")
         fields["title"] = t
     if "description" in b:
         fields["description"] = str(b.get("description") or "")[:8000]
@@ -881,7 +918,12 @@ def api_upload(app: App, req: dict):
     kind = str(b.get("kind") or "factory").strip().lower()
     if kind not in KINDS:
         raise ApiError(400, "蓝图类型只能是 工厂 / 戴森球 / 机甲。")
-    file_name = str(b.get("file_name") or "")[:200]
+    equivalent = _equivalent_input(b, kind)
+    file_name = str(b.get("file_name") or "")
+    if kind != "dyson_sphere":
+        file_name = file_name[:200]
+    elif len(file_name) > DYSON_TITLE_LIMIT:
+        raise ApiError(400, f"戴森球文件名最多 {DYSON_TITLE_LIMIT} 个字。")
     if kind == "mecha":
         b64 = b.get("content_base64")
         if not isinstance(b64, str) or not b64.strip():
@@ -928,7 +970,11 @@ def api_upload(app: App, req: dict):
                         "existing": {"id": existing["id"], "title": existing["title"],
                                      "author_name": existing["author_name"]}})
 
-    title = str(b.get("title") or default_title).strip()[:100] or "未命名蓝图"
+    title = str(b.get("title") or default_title).strip() or "未命名蓝图"
+    if kind != "dyson_sphere":
+        title = title[:100]
+    elif len(title) > DYSON_TITLE_LIMIT:
+        raise ApiError(400, f"戴森球标题最多 {DYSON_TITLE_LIMIT} 个字。")
     desc = str(b.get("description") or default_desc or "").strip()[:4000]
     category = str(b.get("category") or "未分类").strip()[:20] or "未分类"
     tags = str(b.get("tags") or "").strip()[:200]
@@ -971,6 +1017,7 @@ def api_upload(app: App, req: dict):
         outputs_json = "[]"
 
     data = {
+        **equivalent,
         "fingerprint": fp, "title": title, "author_name": author_name,
         "author_id": u["id"], "uploader_id": u["id"], "description": desc,
         "category": category, "tags": tags,
@@ -1162,6 +1209,32 @@ def api_arbitration_vote(app: App, req: dict, id: str):
     return {"case": case}
 
 
+@route("GET", r"/api/arbitration/(?P<id>\d+)/comments")
+def api_arbitration_comments(app: App, req: dict, id: str):
+    args = req.get("args") or {}
+    before = _int_arg(args, "before")
+    if "before" in args and (before is None or before < 1):
+        raise ApiError(400, "讨论分页编号无效。")
+    try:
+        return app.store.list_arbitration_comments(_integer(id, "裁决编号无效。"), before)
+    except StoreError as exc:
+        raise ApiError(404, str(exc)) from exc
+
+
+@route("POST", r"/api/arbitration/(?P<id>\d+)/comments")
+def api_arbitration_comment(app: App, req: dict, id: str):
+    u = _require_user(req)
+    body = req["body"]
+    try:
+        result = app.store.comment_arbitration(_integer(id, "裁决编号无效。"), u["id"],
+                                               body.get("text"), body.get("request_id"))
+    except StoreError as exc:
+        raise ApiError(400, str(exc)) from exc
+    if result["created"]:
+        app.store.audit(u["id"], "arbitration_comment", f"case={id} comment={result['id']}")
+    return result
+
+
 @route("POST", r"/api/admin/arbitration/(?P<id>\d+)/settle")
 def api_admin_settle_arbitration(app: App, req: dict, id: str):
     u = _require_admin(req)
@@ -1218,6 +1291,7 @@ def api_my_uploads(app: App, req: dict):
                                   tag=(a.get("tag") or [""])[0].strip(),
                                   without_tag=(a.get("without_tag") or [""])[0].strip(),
                                   product=(a.get("product") or [""])[0].strip(),
+                                  dyson_equivalent=_equivalent_query(a),
                                   kind=kind)
     pv = app.store.get_previews([x["id"] for x in r["items"]])
     for it in r["items"]:
@@ -1417,11 +1491,12 @@ def api_admin_blueprint_edit(app: App, req: dict, id: str):
     if not bp:
         raise ApiError(404, "没有这张蓝图。")
     b = req["body"]
-    fields: dict = {}
+    fields = _equivalent_input(b, bp["kind"])
     if "title" in b:
         title = str(b.get("title") or "").strip()
-        if not title or len(title) > 200:
-            raise ApiError(400, "标题要 1~200 个字。")
+        limit = DYSON_TITLE_LIMIT if bp["kind"] == "dyson_sphere" else 200
+        if not title or len(title) > limit:
+            raise ApiError(400, f"标题要 1~{limit} 个字。")
         fields["title"] = title
     if "description" in b:
         fields["description"] = str(b.get("description") or "")[:8000]
@@ -1664,11 +1739,22 @@ class Handler(BaseHTTPRequestHandler):
             c = cookies.SimpleCookie()
             try:
                 c.load(raw)
-                if "sid" in c:
+                if "sid" in c and not c["sid"].value.startswith(auth.REMOTE_SESSION_PREFIX):
                     return c["sid"].value
             except Exception:
                 pass
         return ""
+
+    def _session_key(self) -> str:
+        if not self.server.remote:
+            return self._cookie_token()
+        values = self.headers.get_all("Authorization", [])
+        if not values:
+            return ""
+        match = re.fullmatch(r"Bearer ([A-Za-z0-9_-]{43})", values[0])
+        if len(values) != 1 or not match:
+            raise ApiError(401, "请重新登录远程服务器。")
+        return auth.remote_session_key(match[1])
 
     def _read_body(self) -> dict:
         lengths = self.headers.get_all("Content-Length", [])
@@ -1696,6 +1782,15 @@ class Handler(BaseHTTPRequestHandler):
         return data
 
     def _check_api_request(self, path: str) -> None:
+        # 显式区分两套协议。远程模式只收桌面 API 请求，凭据不使用 Cookie。
+        remote = getattr(self.server, "remote", False)
+        if self.headers.get_all("X-DSPM-Remote", []) != (["1"] if remote else []):
+            raise ApiError(403, "服务器与客户端的连接模式不匹配。")
+        if remote:
+            if "Cookie" in self.headers or "X-DSPM-Desktop" in self.headers:
+                raise ApiError(403, "远程服务不接受本机凭据。")
+            if path == "/api/setup" or path.startswith(("/api/local/", "/api/update/")):
+                raise ApiError(403, "远程模式不提供本机操作。")
         # 桌面模式的令牌只在内存里。即使知道本机端口也不能直接调用桌面端接口。
         expected = self.server.desktop_token
         if expected:
@@ -1760,6 +1855,9 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if method == "GET" and not p.startswith("/api/"):
+            if self.server.remote:
+                self.send_json(404, {"error": "远程服务只提供桌面 API。"})
+                return
             if self.server.app.web_enabled and self._serve_static(p):
                 return
             if not self.server.app.web_enabled and p == "/":
@@ -1783,9 +1881,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(400, "查询参数过多。") from exc
             body = self._read_body() if method in ("POST", "DELETE") else {}
             # 在收到完整内容后重新读取当前会话，避免上传期间已退出或已被撤权。
-            token = self._cookie_token()
+            token = self._session_key()
             user = self.server.app.store.get_user_by_session(token) if token else None
             req = {"token": token, "user": user, "args": args, "body": body, "headers": self.headers}
+            if self.server.remote:
+                if not user and p not in ("/api/me", "/api/levels", "/api/login",
+                                          "/api/register", "/api/logout"):
+                    raise ApiError(401, "请先登录远程服务器。")
+                if p.startswith("/api/admin/"):
+                    _require_admin(req)
             for m, rx, fn in ROUTES:
                 if m != method:
                     continue
@@ -1806,12 +1910,14 @@ class Handler(BaseHTTPRequestHandler):
                     self._send(200, data, ctype, headers)
                     return
                 extra = []
-                # 登录/注册成功：设置 cookie
-                want_cookie = p in ("/api/login", "/api/register", "/api/setup") and result.get("token")
-                if want_cookie:
+                if self.server.remote:
+                    if p == "/api/me":
+                        result.update(remote=True, needs_setup=False,
+                                      allow_registration=self.server.app.allow_registration)
+                elif p in ("/api/login", "/api/register", "/api/setup") and result.get("token"):
                     extra.append(("Set-Cookie",
                                   f"sid={result.pop('token')}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000"))
-                if p == "/api/logout":
+                elif p == "/api/logout":
                     extra.append(("Set-Cookie", "sid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"))
                 self.send_json(200, result, extra)
                 return
@@ -1846,6 +1952,9 @@ class Server(ThreadingHTTPServer):
 
     def __init__(self, addr, app: App, *, desktop_token: str = ""):
         self.app = app
+        self.remote = getattr(app, "remote", False)
+        if self.remote and (addr[0] != "127.0.0.1" or desktop_token):
+            raise ValueError("远程服务只允许在 127.0.0.1 上由 HTTPS 网关转发。")
         self.desktop_token = desktop_token
         super().__init__(addr, Handler)
         self.loopback = ipaddress.ip_address(self.server_address[0]).is_loopback
@@ -1862,24 +1971,40 @@ class Server(ThreadingHTTPServer):
 
 def create_server(data_dir, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
                   local_enabled: bool = True, auto_sync: bool = True,
-                  sync_interval: float = 20.0, web_enabled: bool = False, desktop_token: str = "") -> Server:
+                  sync_interval: float = 20.0, web_enabled: bool = False, desktop_token: str = "",
+                  remote: bool = False, allow_registration: bool = False) -> Server:
+    if allow_registration and not remote:
+        raise ValueError("--allow-registration 仅用于 --remote。")
+    if remote:
+        if host not in ("127.0.0.1", "localhost") or desktop_token or web_enabled:
+            raise ValueError("远程服务只允许回环监听，不能同时开启本机桌面或网页模式。")
+        host = "127.0.0.1"
     app = App(data_dir, local_enabled=local_enabled, auto_sync=auto_sync,
-              sync_interval=sync_interval, web_enabled=web_enabled)
+              sync_interval=sync_interval, web_enabled=web_enabled, remote=remote,
+              allow_registration=allow_registration)
+    if remote and not any(_is_admin(user) for user in app.store.list_users()):
+        raise ValueError("远程服务需要已有管理员，请先在服务器运行 init-admin。")
     return Server((host, port), app, desktop_token=desktop_token)
 
 
 def serve(data_dir, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
           local_enabled: bool = True, auto_sync: bool = True,
           sync_interval: float = 20.0, open_browser: bool = False,
-          web_enabled: bool = False):
+          web_enabled: bool = False, remote: bool = False, allow_registration: bool = False):
+    if remote and open_browser:
+        raise ValueError("远程模式不支持 --open。")
     srv = create_server(data_dir, host=host, port=port, local_enabled=local_enabled,
-                        auto_sync=auto_sync, sync_interval=sync_interval, web_enabled=web_enabled)
+                        auto_sync=auto_sync, sync_interval=sync_interval, web_enabled=web_enabled,
+                        remote=remote, allow_registration=allow_registration)
     app = srv.app
     app.start_background_sync()
     url = f"http://{host}:{srv.server_address[1]}/"
     print(f"蓝图管理平台起来了：{url}")
     print(f"数据目录：{app.data_dir}")
-    if not srv.loopback:
+    if remote:
+        print("远程桌面 API 只监听回环地址。跨机器连接请配置 HTTPS 反向代理。")
+        print("开放注册。" if allow_registration else "注册已关闭，由管理员创建账号。")
+    elif not srv.loopback:
         print("当前监听非回环地址，已关闭本机操作和自动同步。首次使用请先在本机初始化管理员。")
     print("按 Ctrl+C 停。")
     if open_browser:

@@ -150,7 +150,10 @@ def import_directory(
         category_path = "/".join(dirs) if dirs else category
         tags = ",".join(dict.fromkeys(dirs[:3]))[:200]
 
-        title = str(default_title or "未命名蓝图").strip()[:100] or "未命名蓝图"
+        title = str(default_title or "未命名蓝图").strip() or "未命名蓝图"
+        # 戴森球标题取完整文件名（去扩展名），截断后再解析会误读末尾的当量。
+        if kind != "dyson_sphere":
+            title = title[:100]
         data = {
             "fingerprint": fp,
             "title": title,
@@ -161,7 +164,7 @@ def import_directory(
             "category": category[:20] or "未分类",
             "category_path": category_path[:200],
             "tags": tags,
-            "file_name": p.name[:200],
+            "file_name": p.name if kind == "dyson_sphere" else p.name[:200],
             "game_version": meta.get("game_version") or "",
             "data_version": int(meta.get("data_version") or 0),
             "header_version": meta.get("header_version") or "",
