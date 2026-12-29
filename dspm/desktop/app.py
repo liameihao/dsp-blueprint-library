@@ -317,8 +317,8 @@ class MainWindow(QMainWindow):
         if user:
             self.needs_setup = False
         self.sidebar.refresh_user()
-        if changed and user and self.current_key == "connections":
-            # 名单属于上一账号，不把该账号的导航状态带到下一账号。
+        if changed and (not user or self.current_key == "connections"):
+            # 登出或在私人名单中换号后，不保留上一账号的导航状态。
             self.show_page("catalog")
 
     def handle_user_button(self) -> None:
@@ -355,7 +355,6 @@ class MainWindow(QMainWindow):
         self.api.logout()
         self.set_user(None)
         self.statusBar().showMessage("已退出登录", 4000)
-        self.show_page("catalog")
         self._show_session_warning()
 
     # ----- 路由
@@ -1936,12 +1935,13 @@ class DetailPage(QWidget):
         ml.addWidget(desc)
 
         entries: list[tuple[str, str]] = []
+        category = (bp.get("category_path") or bp.get("category") or "未分类").replace("/", " › ")
         nonman = "非制造型蓝图" in (bp.get("tags_list") or [])
         if kind == "factory":
             entries = [
                 ("建筑数", f"{bp.get('buildings', 0)} 座"),
                 ("占地", bp.get("bounds") or "—"),
-                ("分类", (bp.get("category_path") or "—").replace("/", " › ")),
+                ("分类", category),
                 ("游戏版本", bp.get("game_version") or "—"),
                 ("数据版本", f"v{bp.get('data_version', 0)}"),
                 ("文件大小", fmt_bytes(bp.get("size_bytes"))),
@@ -1955,7 +1955,7 @@ class DetailPage(QWidget):
                 text = str(value) + {"manual": "（手填）", "title": "（标题）"}.get(source, "")
             entries = [
                 ("戴森球当量", text),
-                ("类型", "戴森球蓝图"), ("分类", (bp.get("category_path") or "—").replace("/", " › ")),
+                ("类型", "戴森球蓝图"), ("分类", category),
                 ("游戏版本", bp.get("game_version") or "—"),
                 ("文件大小", fmt_bytes(bp.get("size_bytes"))),
                 ("指纹", (bp.get("fingerprint") or "")[:16] + "…"),
@@ -1963,7 +1963,7 @@ class DetailPage(QWidget):
         else:
             entries = [
                 ("类型", "机甲外观"), ("文件大小", fmt_bytes(bp.get("size_bytes"))),
-                ("分类", (bp.get("category_path") or "—").replace("/", " › ")),
+                ("分类", category),
                 ("指纹", (bp.get("fingerprint") or "")[:16] + "…"),
             ]
         entries.append(("使用积分", f"{bp.get('price', 1)} 分"))
@@ -2122,12 +2122,12 @@ class DetailPage(QWidget):
             lc.addWidget(lbl("订阅保存在服务器。请手动另存蓝图或复制蓝图码，订阅不会写入游戏目录。", "muted", wrap=True))
         elif local and local.get("enabled"):
             folder = target_path(bp, local["location"]["blueprint_dir"]).parent
-            path = QLabel(str(folder))
-            path.setProperty("role", "path")
-            path.setTextFormat(Qt.PlainText)
-            path.setWordWrap(True)
-            path.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            path.setTextInteractionFlags(Qt.TextSelectableByMouse)
+            path = QLineEdit(str(folder))
+            path.setReadOnly(True)
+            path.setAccessibleName("订阅目标目录")
+            path.setToolTip(literal_text(str(folder)))
+            path.setCursorPosition(0)
+            path.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
             lc.addWidget(path)
             report = local.get("last_sync") or {}
             if any(x["id"] == bp["id"] for x in report.get("missing_source", [])):

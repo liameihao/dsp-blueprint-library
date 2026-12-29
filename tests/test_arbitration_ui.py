@@ -109,6 +109,14 @@ class ArbitrationUiTest(unittest.TestCase):
             self.assertEqual({"登录", "登录 / 注册"} & self.actions().keys(), {label})
             self.assertNotIn("查看被举报的蓝图", self.actions())
         self.win.api.get.assert_not_called()
+        self.win.user = {"id": 3, "level": 5}
+        self.page.refresh()
+        self.qt.processEvents()
+        self.assertTrue(self.page.filter.isEnabled())
+        self.assertTrue(self.page.selector.isEnabled())
+        self.assertFalse(self.page.prev.isEnabled())
+        self.assertTrue(self.page.next.isEnabled())
+        self.assertIn("查看被举报的蓝图", self.actions())
 
     def test_related_filter_ignores_missing_voter_ids_and_null_vote_lists(self):
         self.other["votes"] = None

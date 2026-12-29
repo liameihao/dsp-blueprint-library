@@ -87,9 +87,11 @@ def capture(data, output, version):
     def snapshot(scene):
         # 只抓应用客户区。设置页关闭本机功能，并在落盘前检查控件中没有临时路径。
         for kind in (QLineEdit, QLabel):
-            assert all(str(data.parent) not in w.text() for w in window.findChildren(kind))
+            assert all(data.parent.name.casefold() not in w.text().casefold() for w in window.findChildren(kind))
         image = window.grab()
-        assert image.devicePixelRatio() == scale
+        if abs(image.devicePixelRatio() - scale) > 0.001:
+            raise RuntimeError(f"界面对照需先将 Windows 显示缩放设为 100%。"
+                               f"当前 Qt 像素比 {image.devicePixelRatio()}，预期 {scale}。")
         assert image.size() == QSize(round(1120 * scale), round(720 * scale))
         name = f"design-{version}-{scene}.png"
         if not image.save(str(output / name)):
@@ -190,8 +192,9 @@ def main():
         for version, src in (("before", old), ("after", SOURCE)):
             for scale in ("1", "1.5"):
                 data = root / f"{version}-{scale}"
-                env = dict(os.environ, HOME=tmp, USERPROFILE=tmp, TEMP=tmp, TMP=tmp, APPDATA=tmp,
-                           LOCALAPPDATA=tmp, DSPM_DATA=str(data), DSP_GAME_DIR="", DSPM_UPDATE_URL="",
+                home = str(root)
+                env = dict(os.environ, HOME=home, USERPROFILE=home, TEMP=home, TMP=home, APPDATA=home,
+                           LOCALAPPDATA=home, DSPM_DATA=str(data), DSP_GAME_DIR="", DSPM_UPDATE_URL="",
                            QT_QPA_PLATFORM="windows", QT_SCALE_FACTOR=scale, QT_SCALE_FACTOR_ROUNDING_POLICY="PassThrough")
                 report = subprocess.check_output(
                     [sys.executable, "-I", "-B", "-X", "utf8", "-c", runner, str(SCRIPT),

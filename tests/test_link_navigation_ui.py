@@ -326,6 +326,16 @@ class LinkNavigationTest(unittest.TestCase):
         self.click(self.win.profile_page.back_button)
         self.assertIs(self.win.stack.currentWidget(), self.win.catalog_page)
 
+    def test_signing_out_from_private_connections_leaves_no_blank_page(self):
+        self.click("个人主页")
+        self.win.open_connections("following")
+        self.wait()
+        self.win.set_user(None)
+        self.wait()
+        self.assertIs(self.win.stack.currentWidget(), self.win.catalog_page)
+        self.assertEqual(self.win.connections_page.kind, "")
+        self.assertFalse(self.win.connections_page.count.text())
+
     def test_invalidated_connections_refresh_returns_to_catalog(self):
         self.click("个人主页")
         self.win.open_connections("followers")

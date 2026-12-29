@@ -33,7 +33,7 @@ class DysonEquivalentUiTest(unittest.TestCase):
         self.api.me.return_value = {"user": {"id": 1, "username": "author", "level": 5, "can_upload": True}}
         self.api.get.return_value = {"views": [], "dyson_equivalents": [
             {"name": "unknown", "count": 1}, {"name": "0", "count": 1}]}
-        self.bp = {"id": 7, "title": "单层--12", "kind": "dyson_sphere", "author_id": 1,
+        self.bp = {"id": 7, "title": "单层--12", "kind": "dyson_sphere", "category": "单层", "author_id": 1,
                    "dyson_equivalent": 0, "dyson_equivalent_source": "manual"}
         self.api.blueprint.return_value = self.bp
         self.api.list_blueprints.return_value = {"total": 1, "items": [self.bp], "page_size": 15}
@@ -70,6 +70,7 @@ class DysonEquivalentUiTest(unittest.TestCase):
         labels = [w.text() for w in self.win.detail_page.scroll.widget().findChildren(QLabel)]
         self.assertIn("戴森球当量", labels)
         self.assertIn("0（手填）", labels)
+        self.assertIn("单层", labels)
         self.win.go_back()
         self.wait()
         self.assertEqual(combo.currentData(), "0")

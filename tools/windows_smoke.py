@@ -178,15 +178,17 @@ def exercise(window, uid, people, output, shell_links, checks):
     def snapshot(name):
         with ExitStack() as restore:
             # 只在截图时替换临时目录前缀。实际点击、读写仍使用原来的隔离目录。
-            if window.current_key == "settings":
+            if window.current_key in ("settings", "detail"):
                 root = str(window.data_dir.parent)
                 for kind in (QLabel, QLineEdit):
-                    for field in window.settings_page.findChildren(kind):
+                    for field in window.stack.currentWidget().findChildren(kind):
                         value = field.text()
                         if root in value:
                             restore.enter_context(QSignalBlocker(field))
                             restore.callback(field.setText, value)
                             field.setText(value.replace(root, "示例目录"))
+                            if isinstance(field, QLineEdit):
+                                field.setCursorPosition(0)
             # 异步加载完成后，等下一轮布局事件定位标签和分页控件。
             QTest.qWait(120)
             require(window.grab().save(str(output / (name + ".png"))), "Screenshot failed")
@@ -345,6 +347,10 @@ def exercise(window, uid, people, output, shell_links, checks):
     click(cards[0])
     ready(window.detail_page)
     require(window.detail_page._bp.get("dyson_equivalent_source") == "title", "Missing sphere metadata")
+    fields = window.detail_page.scroll.widget()
+    require(any(x.text() == "单层" for x in fields.findChildren(QLabel)), "Missing legacy category")
+    path, = (x for x in fields.findChildren(QLineEdit) if x.accessibleName() == "订阅目标目录")
+    require(path.isReadOnly() and path.toolTip() == path.text(), "Subscription destination not readable")
     snapshot("06-equivalent-detail")
 
     author, reporter = people["following"].values()
