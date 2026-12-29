@@ -88,7 +88,7 @@ class PreviewTest(unittest.TestCase):
                     self.assertTrue(control.isVisible() and control.isEnabled())
                     bounds = QRect(control.mapTo(viewport, QPoint()), control.size())
                     self.assertTrue(viewport.rect().contains(bounds), (name, bounds))
-                for name in ("编辑蓝图", "换预览图…", "重新上传新版…", "查看大图", "取消评分", "立即同步"):
+                for name in ("编辑蓝图", "换预览图…", "重新上传新版…", "查看大图", "取消评分", "立即同步订阅"):
                     self.assertIn(name, buttons)
                 self.assertEqual("复制蓝图码" in buttons, kind != "mecha")
                 self.assertEqual("在游戏里应用" in buttons, kind == "dyson_sphere")

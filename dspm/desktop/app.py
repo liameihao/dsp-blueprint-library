@@ -74,8 +74,9 @@ from ..product_icons import PRODUCT_ICON_FILES
 from ..rates import rate_text
 from ..sync import safe_file_name, target_path, update_local_settings
 from .api import ApiError
+from .connections import ConnectionsPage
 from .library import LibraryPanel
-from .loading import fetch_catalog, fetch_detail, fetch_profile
+from .loading import ProfileTab, fetch_catalog, fetch_detail, fetch_profile
 from .navigation import ReturnPoint, restore_after_layout
 from .tasks import LatestRequest, OperationDialog, run_operation
 from .personal import CompareButton, ComparisonBar, PersonalPage, set_favorite
@@ -185,10 +186,11 @@ class MainWindow(QMainWindow):
         self.arbitration_page = ArbitrationPage(self)
         self.wallet_page = WalletPage(self)
         self.profile_page = ProfilePage(self)
+        self.connections_page = ConnectionsPage(self)
         self.settings_page = SettingsPage(self)
         for page in (self.catalog_page, self.personal_page, self.detail_page, self.submit_page,
                      self.me_page, self.arbitration_page, self.wallet_page, self.profile_page,
-                     self.settings_page):
+                     self.connections_page, self.settings_page):
             self.stack.addWidget(page)
 
         back = QShortcut(QKeySequence("Alt+Left"), self)
@@ -280,6 +282,7 @@ class MainWindow(QMainWindow):
                 self.settings_page._set(QWidget())
                 self.wallet_page._set(QWidget())
             self.profile_page.reset_account()
+            self.connections_page.reset_account()
             self.personal_page.reset_account()
             self.comparison.clear()
             self.detail_page.reset_account()
@@ -341,10 +344,14 @@ class MainWindow(QMainWindow):
             QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes
 
     def _activate(self, key, page, nav):
+        if self.current_key == "settings" and key != "settings":
+            self.settings_page.clear_passwords()
         if self.current_key == "detail" and key != "detail":
             self.detail_page.request.invalidate()
         if self.current_key == "profile" and key != "profile":
             self.profile_page.request.invalidate()
+        if self.current_key == "connections" and key != "connections":
+            self.connections_page.request.invalidate()
         if self.current_key == "personal" and key != "personal":
             self.personal_page.request.invalidate()
         self.current_key = key
@@ -394,6 +401,9 @@ class MainWindow(QMainWindow):
         if self.current_key == "profile":
             self.profile_page.refresh()
             return
+        if self.current_key == "connections":
+            self.connections_page.refresh()
+            return
         self.show_page(self.current_key)
 
     def _blueprint_status_changed(self, bp: dict) -> None:
@@ -404,8 +414,7 @@ class MainWindow(QMainWindow):
             self.detail_page.refresh()
         elif self.current_key in ("catalog", "personal"):
             self.stack.currentWidget().refresh(ReturnPoint.capture(self))
-        elif self.current_key == "profile" and (
-                self.profile_page._tabs is None or self.profile_page.active_tab in (0, 2, 4)):
+        elif self.current_key == "profile" and self.profile_page.active_tab != ProfileTab.FEEDBACK:
             self.profile_page.refresh(ReturnPoint.capture(self))
 
     def _remember_source(self):
@@ -436,13 +445,25 @@ class MainWindow(QMainWindow):
 
     def _profile(self, user_id, origin=None):
         own = self.user and user_id == self.user.get("id")
-        self.profile_page.active_tab = origin.tab if origin else 0
+        self.profile_page.active_tab = origin.tab if origin else ProfileTab.OVERVIEW
         self._activate("profile", self.profile_page, "me" if own else "")
         self._set_back_label(self.profile_page)
         self.profile_page.load(user_id, origin)
 
+    def open_connections(self, kind: str) -> None:
+        if (self.current_key != "profile" or not self.user or self.profile_page.uid != self.user["id"]
+                or kind not in ConnectionsPage.TITLES):
+            return
+        self._remember_source()
+        self._connections(kind)
+
+    def _connections(self, kind, origin=None):
+        self._activate("connections", self.connections_page, "me")
+        self._set_back_label(self.connections_page)
+        self.connections_page.load(kind, origin)
+
     def go_back(self) -> None:
-        if self.current_key not in ("detail", "profile"):
+        if self.current_key not in ("detail", "profile", "connections"):
             return
         if not self._trail:
             self.show_page("catalog")
@@ -458,6 +479,11 @@ class MainWindow(QMainWindow):
             self._detail(point.identity, point)
         elif point.key == "profile":
             self._profile(point.identity, point)
+        elif point.key == "connections":
+            self._connections(point.connection_kind, point)
+        elif point.key == "settings":
+            self._activate("settings", self.settings_page, "settings")
+            self.settings_page.resume(point)
         else:
             self.show_page(point.key)
             page = self.stack.currentWidget()
@@ -488,6 +514,7 @@ class MainWindow(QMainWindow):
         self.personal_page.stop()
         self.detail_page.request.invalidate()
         self.profile_page.request.invalidate()
+        self.connections_page.request.invalidate()
         if self._admin_window is not None:
             self._admin_window.close()
         try:
@@ -1384,14 +1411,14 @@ def _show_sync_result(parent, report: dict) -> None:
         QMessageBox.information(parent, "同步完成", summary)
 
 
-def _sync_library(window):
+def _sync_library(window, after=None):
     if not window.ensure_login():
         return
     api = window.api
 
     def done(report):
         _show_sync_result(window, report)
-        window.refresh_current()
+        (after or window.refresh_current)()
 
     run_operation(window, "同步订阅", "正在核对订阅文件，本机修改过的文件会保留。",
                   lambda _: api.post("/api/local/sync", {}, timeout=3600), done)
@@ -1918,7 +1945,7 @@ class DetailPage(QWidget):
             else:
                 lc.addWidget(lbl("订阅后同步到此目录。", "muted"))
             row = QHBoxLayout()
-            row.addWidget(button("立即同步", "ghost", lambda: _sync_library(self.w)))
+            row.addWidget(button("立即同步订阅", "ghost", lambda: _sync_library(self.w)))
             row.addStretch(1)
             lc.addLayout(row)
         else:
@@ -2002,7 +2029,7 @@ class DetailPage(QWidget):
         loc = local.get("location") or {}
         game_dir = loc.get("game_dir") or loc.get("game_detected") or ""
         if not game_dir:
-            QMessageBox.warning(self, "找不到游戏目录", "先到「我的 → 本机」把游戏目录填上。")
+            QMessageBox.warning(self, "找不到游戏目录", "请到「设置 → 手动设置目录」填写游戏目录并保存。")
             return
 
         if not dysonmod.is_plugin_installed(game_dir):
@@ -2637,86 +2664,28 @@ class SubmitPage(QWidget):
 
 
 # --------------------------------------------------------------------------- #
-# 我的（订阅 / 投稿 / 本机）
+# 我的（游客入口 / 订阅与反馈 / 蓝图编辑）
 # --------------------------------------------------------------------------- #
 
 class MePage(QWidget):
+    """未登录的「我的」入口。登录后由 MainWindow 直接进入个人主页。"""
+
     def __init__(self, window: MainWindow):
         super().__init__()
         self.w = window
-        self._content: QWidget | None = None
-        self.uploads_page = 1
-        self.area = QVBoxLayout(self)
-        self.area.setContentsMargins(28, 22, 28, 18)
-        self.area.setSpacing(8)
-
-    def _set(self, widget: QWidget) -> None:
-        if self._content is not None:
-            self.area.removeWidget(self._content)
-            self._content.hide()
-            self._content.setParent(None)
-            self._content.deleteLater()
-        self._content = widget
-        self.area.addWidget(widget, 1)
 
     def refresh(self) -> None:
-        u = self.w.user
-        if not u:
-            w = QWidget()
-            v = QVBoxLayout(w)
-            v.addWidget(lbl("我的", "h1"))
-            v.addStretch(1)
-            t = lbl("先登录", "h2")
-            t.setAlignment(Qt.AlignCenter)
-            v.addWidget(t)
-            s = lbl("登录后能看自己的订阅、投稿和本机蓝图目录。", "muted")
-            s.setAlignment(Qt.AlignCenter)
-            v.addWidget(s)
-            row = QHBoxLayout()
-            row.addStretch(1)
-            row.addWidget(button("登录 / 注册", "primary", self.w.open_login))
-            row.addStretch(1)
-            v.addLayout(row)
-            v.addStretch(1)
-            self._set(w)
+        if self.layout() is not None:
             return
-
-        try:
-            subs = self.w.api.get("/api/me/subscriptions")["items"]
-            updata = self.w.api.get(f"/api/me/uploads?page={self.uploads_page}&page_size=20")
-            ups = updata["items"]
-            ups_total = updata["total"]
-            fb = self.w.api.get("/api/my/feedback")
-        except ApiError as exc:
-            QMessageBox.warning(self, "加载失败", exc.message)
-            return
-        local = None
-        try:
-            local = self.w.api.get("/api/local/status")
-        except ApiError:
-            local = None
-
-        w = QWidget()
-        v = QVBoxLayout(w)
-        v.setContentsMargins(0, 0, 0, 0)
-        v.setSpacing(6)
+        v = QVBoxLayout(self)
+        v.setContentsMargins(28, 22, 28, 18)
+        v.setSpacing(8)
         v.addWidget(lbl("我的", "h1"))
-        role = self.w.level_name_of(u)
-        v.addWidget(lbl(f"{sponsor_name_html(u.get('display_name', ''), bool(u.get('sponsor_active')))}"
-                        f"（@{_html_escape(u.get('username', ''))}）· {_html_escape(role)} · "
-                        f"{fmt_date(u.get('created_at'))} 加入", "muted", rich=True))
-        v.addWidget(link_button("我的个人主页 →", lambda: self.w.open_profile(int(u["id"]))))
-        v.addSpacing(4)
-
-        tabs = QTabWidget()
-        self._uploads_total = ups_total
-        tabs.addTab(self._subs_tab(subs), f"我的订阅 ({len(subs)})")
-        tabs.addTab(self._uploads_tab(ups, ups_total), f"我的投稿 ({ups_total})")
-        tabs.addTab(self._feedback_tab(fb),
-                    f"举报与反馈 ({len({x['id'] for x in (fb.get('authored') or []) + (fb.get('reported') or [])})})")
-        tabs.addTab(self._local_tab(local), "本机")
-        v.addWidget(tabs, 1)
-        self._set(w)
+        v.addStretch(1)
+        v.addWidget(lbl("先登录", "h2"), 0, Qt.AlignCenter)
+        v.addWidget(lbl("登录后可查看自己的投稿、订阅和反馈。", "muted"), 0, Qt.AlignCenter)
+        v.addWidget(button("登录 / 注册", "primary", self.w.open_login), 0, Qt.AlignCenter)
+        v.addStretch(1)
 
     # ----- 我的订阅
 
@@ -2751,73 +2720,7 @@ class MePage(QWidget):
         scroll.setWidget(host)
         return scroll
 
-    # ----- 我的投稿
-
-    def _uploads_tab(self, ups: list[dict], total: int = 0) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        host = QWidget()
-        v = QVBoxLayout(host)
-        v.setContentsMargins(0, 8, 8, 8)
-        v.setSpacing(8)
-        if not ups:
-            t = lbl("还没投过稿。有上传资格后去「投稿」发第一张。", "muted")
-            v.addWidget(t)
-        for bp in ups:
-            row = QFrame()
-            row.setProperty("card", True)
-            rl = QVBoxLayout(row)
-            rl.setContentsMargins(12, 8, 12, 8)
-            rl.setSpacing(4)
-            top = QHBoxLayout()
-            title = link_button(bp.get("title") or "未命名蓝图",
-                                lambda i=int(bp["id"]): self.w.open_detail(i))
-            top.addWidget(title)
-            top.addStretch(1)
-            st = "已下架" if bp.get("status") == "hidden" else "已发布"
-            meta = f"{st} · 评分 {float(bp['avg_rating']):.2f}" if bp.get("rating_count") else f"{st} · 评分 —"
-            meta += f" · 使用 {bp.get('use_count', 0)}"
-            m = lbl(meta, "muted")
-            top.addWidget(m)
-            rl.addLayout(top)
-            rate_txt = (f"{float(bp.get('per_minute')):g} /分"
-                        if bp.get("per_minute") else "—")
-            rl.addWidget(lbl("产物：" + (bp.get("final_product") or "未分类")
-                             + f" · {rate_txt} · 标签："
-                             + ("、".join(bp.get("tags_list") or []) or "（无）")
-                             + f" · 使用要 {bp.get('price', 1)} 积分", "muted", wrap=True))
-            acts = QHBoxLayout()
-            acts.addWidget(button("改信息/标签…", "ghost", lambda b=bp: self._edit_my_bp(b)))
-            acts.addWidget(button("换预览图…", "ghost", lambda b=bp: self._set_preview_image(b)))
-            acts.addWidget(button("重新上传…", "ghost", lambda b=bp: self._reupload_my_bp(b)))
-            acts.addStretch(1)
-            rl.addLayout(acts)
-            v.addWidget(row)
-        if total > 20:
-            pages = (total + 19) // 20
-            pager = QHBoxLayout()
-            pager.addWidget(button("← 上一页", "ghost", lambda: self._uploads_go(-1)))
-            pager.addWidget(lbl(f"第 {self.uploads_page} / {pages} 页 · 共 {total} 张", "muted"))
-            pager.addWidget(button("下一页 →", "ghost", lambda: self._uploads_go(1)))
-            pager.addStretch(1)
-            v.addLayout(pager)
-        v.addStretch(1)
-        scroll.setWidget(host)
-        return scroll
-
-    def _uploads_go(self, delta: int) -> None:
-        total = getattr(self, "_uploads_total", 0)
-        if not total:
-            try:
-                total = self.w.api.get("/api/me/uploads?page=1&page_size=1")["total"]
-            except ApiError:
-                return
-        pages = max(1, (total + 19) // 20)
-        self.uploads_page = max(1, min(pages, self.uploads_page + delta))
-        self.refresh()
-
-    def _reupload_my_bp(self, bp: dict) -> None:
-        self.w.submit_page.start_blueprint_version(bp)
+    # ----- 蓝图详情的编辑操作
 
     def _edit_my_bp(self, bp: dict, after=None) -> None:
         dlg = QDialog(self)
@@ -2873,7 +2776,7 @@ class MePage(QWidget):
         outer.addLayout(buttons)
         if dlg.exec() == QDialog.Accepted:
             self.w.statusBar().showMessage("蓝图信息已保存", 3000)
-            (after or self.refresh)()
+            (after or self.w.refresh_current)()
 
     def _set_preview_image(self, bp: dict, after=None) -> None:
         path, _ = QFileDialog.getOpenFileName(
@@ -2895,7 +2798,7 @@ class MePage(QWidget):
         try:
             self.w.api.post(f"/api/blueprints/{bp['id']}/preview", {"preview": avatar})
             self.w.statusBar().showMessage("预览图换好了", 3000)
-            (after or self.refresh)()
+            (after or self.w.refresh_current)()
         except ApiError as exc:
             QMessageBox.warning(self, "预览图换不了", exc.message)
 
@@ -3030,213 +2933,6 @@ class MePage(QWidget):
         except ApiError as exc:
             QMessageBox.warning(self, "申请不了", exc.message)
 
-    # ----- 本机
-
-    def _local_tab(self, local: dict | None) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        host = QWidget()
-        v = QVBoxLayout(host)
-        v.setContentsMargins(0, 8, 8, 8)
-        v.setSpacing(10)
-
-        if not local:
-            v.addWidget(lbl("本机功能没开。", "muted"))
-            v.addStretch(1)
-            scroll.setWidget(host)
-            return scroll
-
-        loc = local["location"]
-        src = {"path.txt": "Configs\\path.txt 指定", "default": "默认文档目录",
-               "manual": "手动指定"}.get(loc.get("source"), loc.get("source"))
-
-        info = QFrame()
-        info.setProperty("card", True)
-        il = QVBoxLayout(info)
-        il.setContentsMargins(18, 14, 18, 14)
-        il.setSpacing(6)
-        il.addWidget(lbl("本机 · 蓝图目录", "h2"))
-        exists = loc.get("exists")
-        dot = "<span style='color:#4ade80'>●</span>" if exists else "<span style='color:#ffc857'>●</span>"
-        st = QLabel(f"{dot} {'Blueprint 目录存在' if exists else 'Blueprint 目录还没建（同步时会建）'}"
-                    f" · {src}")
-        st.setTextFormat(Qt.RichText)
-        st.setStyleSheet("font-size:12px;")
-        il.addWidget(st)
-        pathlab = lbl(loc.get("blueprint_dir", ""))
-        pathlab.setProperty("role", "path")
-        pathlab.setWordWrap(True)
-        pathlab.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        il.addWidget(pathlab)
-        il.addWidget(lbl(f"游戏目录：{loc.get('game_detected') or '没找到（可在下面手动填）'}", "muted", wrap=True))
-        il.addWidget(lbl(f"path.txt：{loc.get('override_raw') or '没写（用默认文档目录）'}", "muted", wrap=True))
-        last = fmt_time(local.get("last_sync_at")) if local.get("last_sync_at") else "还没同步过"
-        report = local.get("last_sync")
-        if report:
-            issues = sum(len(report.get(k) or []) for k in ("missing_source", "errors"))
-            preserved = len(report.get("preserved") or [])
-            summary = (f"上次同步  {last}    ·    新增 {len(report['installed'])}    已有 {report['unchanged']}"
-                       f"    移除 {len(report['removed'])}    保留 {preserved}    异常 {issues}")
-            il.addWidget(lbl(summary, "err" if issues else "muted", wrap=True))
-        else:
-            il.addWidget(lbl(f"上次同步  {last}", "muted"))
-        pg = loc.get("game_dir") or loc.get("game_detected") or ""
-        il.addWidget(lbl(
-            "戴森球一键应用插件：" + ("已装" if dysonmod.is_plugin_installed(pg) else
-                                     "未装（戴森球蓝图详情页点「在游戏里应用」会提示装）"), "muted"))
-        if local.get("game_running"):
-            il.addWidget(lbl("⚠ 游戏正在运行", "err"))
-        row = QHBoxLayout()
-        row.setSpacing(14)
-        row.addWidget(button("立即同步订阅", "primary", lambda: _sync_library(self.w)))
-        if report:
-            row.addWidget(link_button("查看上次同步结果", lambda: _show_sync_result(self.w, report)))
-        row.addStretch(1)
-        il.addLayout(row)
-        v.addWidget(info)
-
-        # 手动设置
-        settings = QFrame()
-        settings.setProperty("card", True)
-        sl = QVBoxLayout(settings)
-        sl.setContentsMargins(18, 14, 18, 14)
-        sl.setSpacing(6)
-        sl.addWidget(lbl("手动设置目录", "h2"))
-        sl.addWidget(lbl("自动找不到游戏目录时手填；一般留空就行。", "muted", wrap=True))
-        sl.addWidget(lbl("游戏目录", "muted"))
-        game_edit = QLineEdit(local.get("game_dir_setting") or "")
-        game_edit.setPlaceholderText(r"例如 G:\SteamLibrary\steamapps\common\Dyson Sphere Program")
-        sl.addWidget(game_edit)
-        sl.addWidget(lbl("手动指定蓝图目录", "muted"))
-        bp_edit = QLineEdit(local.get("manual_blueprint_dir") or "")
-        bp_edit.setPlaceholderText(r"例如 H:\DSP BP\Dyson Sphere Program\Blueprint")
-        sl.addWidget(bp_edit)
-        row = QHBoxLayout()
-        row.addWidget(button("保存设置", "ghost", lambda: self._save_local(game_edit, bp_edit)))
-        row.addStretch(1)
-        sl.addLayout(row)
-        v.addWidget(settings)
-
-        # 迁移
-        mig = QFrame()
-        mig.setProperty("card", True)
-        ml = QVBoxLayout(mig)
-        ml.setContentsMargins(18, 14, 18, 14)
-        ml.setSpacing(6)
-        ml.addWidget(lbl("换个地方放游戏数据（蓝图、存档一起搬）", "h2"))
-        note = ("C 盘快满了？可以把游戏数据换到别的盘。自己不用研究配置，照这几步：\n"
-                "1. 先关闭游戏。如果设过手动蓝图目录，请确认它与游戏实际使用的目录一致。\n"
-                "2. 在硬盘里新建一个空文件夹（比如 D:\\戴森球数据），里面不要放别的东西。\n"
-                "3. 点下面的按钮，选中这个空文件夹。\n"
-                "4. 程序会把你的蓝图、存档、机甲外观等数据复制过去，再告诉游戏以后用新位置。旧文件不删。\n"
-                "   如需撤销，请保留原数据、存档和配置备份。")
-        nl = lbl(note, "muted", wrap=True)
-        nl.setMaximumWidth(760)
-        ml.addWidget(nl)
-        row = QHBoxLayout()
-        row.addWidget(button("选择空文件夹并迁移…", "gold",
-                             lambda: self._pick_migrate(loc)))
-        undo = local.get("undo_migration")
-        if undo:
-            row.addWidget(button("撤销上次迁移", "ghost", lambda: self._undo_migration(local)))
-        row.addStretch(1)
-        ml.addLayout(row)
-        if undo:
-            ml.addWidget(lbl(
-                f"上次迁移从 {undo.get('old_docs_root', '')} 迁到了 {undo.get('new_docs_root', '')}。"
-                "撤销会恢复旧配置，新目录里的存档不会自动搬回。", "muted", wrap=True))
-        else:
-            ml.addWidget(lbl("现在没有可撤销的迁移。", "muted"))
-        v.addWidget(mig)
-        v.addStretch(1)
-
-        scroll.setWidget(host)
-        return scroll
-
-    def _save_local(self, game_edit: QLineEdit, bp_edit: QLineEdit) -> None:
-        try:
-            self.w.api.post("/api/local/settings", {
-                "game_dir": game_edit.text().strip(),
-                "manual_blueprint_dir": bp_edit.text().strip(),
-            })
-            self.w.statusBar().showMessage("本机设置已保存", 4000)
-            self.w.refresh_current()
-        except ApiError as exc:
-            QMessageBox.warning(self, "保存失败", exc.message)
-
-    def _pick_migrate(self, loc: dict) -> None:
-        start = ""
-        try:
-            docs = str(loc.get("docs_root") or "")
-            if docs:
-                start = str(Path(docs).parent)
-        except Exception:
-            start = ""
-        new_root = QFileDialog.getExistingDirectory(self, "选择新的数据目录位置", start)
-        if not new_root:
-            return
-        try:
-            if any(x.name.lower() != "desktop.ini" for x in Path(new_root).iterdir()):
-                QMessageBox.information(self, "请选一个空文件夹",
-                                        "这个文件夹里已经有东西了。请在硬盘里新建一个空文件夹再选。\n"
-                                        "空文件夹里不要放别的东西。")
-                return
-        except OSError as exc:
-            QMessageBox.warning(self, "读不了这个文件夹", str(exc))
-            return
-        self._migrate(new_root)
-
-    def _undo_migration(self, local: dict) -> None:
-        undo = local.get("undo_migration") or {}
-        old = undo.get("old_docs_root") or ""
-        if not old:
-            return
-        ok = QMessageBox.question(
-            self, "撤销上次迁移",
-            f"会让游戏回到原来的数据位置：\n{old}\n\n"
-            "请先关闭游戏。新位置的文件会保留，迁移后新增的存档不会自动搬回。确认撤销？",
-            QMessageBox.Yes | QMessageBox.No)
-        if ok != QMessageBox.Yes:
-            return
-        api = self.w.api
-
-        def done(rep):
-            QMessageBox.information(
-                self.w, "已撤销迁移",
-                f"已恢复原数据目录\n{rep.get('restored_docs_root', '')}\n\n"
-                f"蓝图目录\n{rep.get('restored_blueprint_dir', '')}")
-            _sync_warnings(self.w, rep, "已撤销迁移")
-            self.w.refresh_current()
-
-        run_operation(self.w, "撤销迁移", "正在恢复原目录和订阅记录。",
-                      lambda _: api.post("/api/local/migrate/undo", {}, timeout=3600), done)
-
-    def _migrate(self, new_root: str) -> None:
-        if not new_root:
-            QMessageBox.information(self, "还差新位置", "先填新位置。")
-            return
-        ok = QMessageBox.question(
-            self, "确认迁移",
-            f"程序会把你的蓝图、存档、机甲外观等数据复制到：\n{new_root}\n\n"
-            "然后把游戏指向新位置。旧位置的文件不删。游戏要先关掉。继续？",
-            QMessageBox.Yes | QMessageBox.No)
-        if ok != QMessageBox.Yes:
-            return
-        api = self.w.api
-
-        def done(rep):
-            QMessageBox.information(
-                self.w, "迁移完成",
-                f"复制了 {rep.get('files', 0)} 个文件（{fmt_bytes(rep.get('bytes'))}）。\n"
-                f"新蓝图目录\n{rep.get('new_blueprint_dir', '')}\n\n"
-                f"旧目录已保留\n{rep.get('old_blueprint_dir', '')}\n\n"
-                f"path.txt 备份  {rep.get('path_backup') or '原先未设置'}")
-            _sync_warnings(self.w, rep, "迁移完成")
-            self.w.refresh_current()
-
-        run_operation(self.w, "迁移游戏数据", "正在复制并核对游戏数据，请保持游戏关闭。",
-                      lambda _: api.post("/api/local/migrate", {"new_docs_root": new_root}, timeout=3600), done)
-
 
 class ProfilePage(QWidget):
     """个人主页：头像、称号、B站、统计、TA 的蓝图。"""
@@ -3276,7 +2972,7 @@ class ProfilePage(QWidget):
         if self.w.user and self.w.user.get("id") == self.uid:
             tabs = self._tabs = QTabWidget()
             tabs.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Expanding)
-            for name in ("我的主页", "我的关注", "投稿管理", "举报与反馈", "我的订阅", "本机 / 设置"):
+            for name in ("我的主页", "投稿管理", "举报与反馈", "我的订阅"):
                 tabs.addTab(self._placeholder("正在加载…"), name)
             tabs.setCurrentIndex(self.active_tab)
             tabs.currentChanged.connect(self._read_tab)
@@ -3284,7 +2980,7 @@ class ProfilePage(QWidget):
             self._read_tab(tabs.currentIndex(), origin)
         else:
             set_scroll_content(self.scroll, self._placeholder("正在加载作者主页…"))
-            self._read_tab(0, origin)
+            self._read_tab(ProfileTab.OVERVIEW, origin)
 
     def _read_tab(self, tab, origin=None):
         if self._tabs is not None:
@@ -3306,17 +3002,13 @@ class ProfilePage(QWidget):
         self._show_content(widget)
 
     def _render(self, data):
-        tab = self.active_tab if self._tabs is not None else 0
-        if tab == 1:
-            content = self._self_follows_tab(*data)
-        elif tab == 2:
+        tab = self.active_tab if self._tabs is not None else ProfileTab.OVERVIEW
+        if tab == ProfileTab.UPLOADS:
             content = self._self_uploads_tab(*data)
-        elif tab == 3:
+        elif tab == ProfileTab.FEEDBACK:
             content = self.w.me_page._feedback_tab(data)
-        elif tab == 4:
+        elif tab == ProfileTab.SUBSCRIPTIONS:
             content = self.w.me_page._subs_tab(data)
-        elif tab == 5:
-            content = self._self_local_tab(data)
         else:
             content = self._overview(data)
         self._show_content(content)
@@ -3338,85 +3030,120 @@ class ProfilePage(QWidget):
             restore_after_layout(self, origin, content)
 
     def _overview(self, r):
+        from .profile_widgets import ProfileName, connection_tile, profile_stat
+
         u = r.get("user") or {}
         st = r.get("stats") or {}
+        is_self = bool(self.w.user and self.w.user.get("id") == self.uid == u.get("id"))
+        buid = bilibili_uid(u.get("bilibili_uid"))
         host = QWidget()
         v = QVBoxLayout(host)
-        v.setContentsMargins(0, 0, 8, 8)
-        v.setSpacing(10)
+        v.setContentsMargins(0, 8 if is_self else 0, 8, 8)
+        v.setSpacing(12)
         head = QFrame()
-        head.setProperty("card", True)
-        hl = QHBoxLayout(head)
-        hl.setContentsMargins(20, 16, 20, 16)
+        head.setObjectName("profileHeader")
+        head.setStyleSheet("""
+            QFrame#profileHeader { border: 1px solid #244550; border-radius: 14px;
+                background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 #10313a,stop:0.72 #0b2029); }
+        """)
+        hl = QGridLayout(head)
+        hl.setContentsMargins(18, 16, 18, 16)
+        hl.setColumnStretch(1, 1)
+        hl.setHorizontalSpacing(16)
+        hl.setVerticalSpacing(4)
         av = QLabel()
-        av.setPixmap(make_avatar_pixmap(u, 96))
-        av.setFixedSize(96, 96)
-        hl.addWidget(av)
+        avatar = make_avatar_pixmap(u, 144)
+        avatar.setDevicePixelRatio(2)
+        av.setPixmap(avatar)
+        av.setFixedSize(80, 80)
+        av.setAlignment(Qt.AlignCenter)
+        av.setStyleSheet("border: 1px solid #39616a; border-radius: 40px;")
+        hl.addWidget(av, 0, 0, 2 if buid else 1, 1, Qt.AlignVCenter)
         info = QVBoxLayout()
+        info.setSpacing(4)
+        info.setAlignment(Qt.AlignVCenter)
         nh = QHBoxLayout()
-        name_lbl = lbl(sponsor_name_html(u.get("display_name") or u.get("username") or "",
-                                     bool(u.get("sponsor_active"))), "h1")
-        name_lbl.setTextFormat(Qt.RichText)
-        nh.addWidget(name_lbl)
-        eq = u.get("equipped") or {}
-        if eq.get("title"):
-            title_name = {"title_tyson": "🏆 戴森球大亨", "title_traveler": "🌌 光年旅人",
-                          "title_fisher": "🐟 摸鱼达人"}.get(eq.get("title"), "")
-            if title_name:
-                nh.addWidget(lbl(title_name, "muted"))
+        nh.setSpacing(10)
+        nh.addWidget(ProfileName(u.get("display_name") or u.get("username") or "未命名用户"))
+        if u.get("sponsor_active"):
+            badge = lbl("✦ 星冕赞助者")
+            badge.setStyleSheet("background: #362e1b; color: #f4d899; font-size: 11px;"
+                                "font-weight: 600; padding: 3px 7px; border-radius: 5px;")
+            nh.addWidget(badge, 0, Qt.AlignVCenter)
+        title = (u.get("equipped") or {}).get("title")
+        title_name = {"title_tyson": "🏆 戴森球大亨", "title_traveler": "🌌 光年旅人",
+                      "title_fisher": "🐟 摸鱼达人"}.get(title)
+        if title_name:
+            nh.addWidget(lbl(title_name, "muted"))
         nh.addStretch(1)
-        is_self = bool(self.w.user and self.w.user.get("id") == self.uid)
         if not is_self:
             following = bool(r.get("is_following"))
             nh.addWidget(button("已关注" if following else "＋ 关注",
                                 "ghost" if following else "primary",
                                 lambda: self._toggle_follow(following)))
         info.addLayout(nh)
-        badges = [f"@{u.get('username', '')}",
-                  self.w.level_names.get(int(u.get("level") or 5), str(u.get("level") or 5)),
-                  u.get("author_level_name") or f"Lv.{u.get('author_level') or 1}",
-                  "星冕赞助者" if u.get("sponsor_active") else "未赞助",
-                  f"关注 {st.get('following', 0)}", f"粉丝 {st.get('followers', 0)}"]
-        info.addWidget(lbl(" · ".join(badges), "muted"))
+        badges = [self.w.level_name_of(u), u.get("author_level_name") or f"Lv.{u.get('author_level') or 1}"]
+        if u.get("username"):
+            badges.append("@" + u["username"])
+        meta = ElidedLabel("   ·   ".join(badges))
+        meta.setProperty("role", "muted")
+        info.addWidget(meta)
         if u.get("bio"):
-            info.addWidget(lbl(u["bio"], "muted", wrap=True))
-        buid = bilibili_uid(u.get("bilibili_uid"))
+            bio = ElidedLabel(u["bio"])
+            bio.setToolTip(literal_text(u["bio"]))
+            bio.setStyleSheet("color: #c2d7dd;")
+            info.addWidget(bio)
+        hl.addLayout(info, 0, 1)
         if buid:
             url = "https://space.bilibili.com/" + buid
             br = QHBoxLayout()
+            br.setSpacing(16)
             br.addWidget(link_button(f"B站主页：space.bilibili.com/{buid} ↗",
                                      lambda: self._open_bili(url)))
             br.addWidget(link_button("复制链接", lambda: self._copy_bili(url)))
             br.addStretch(1)
-            info.addLayout(br)
-        if is_self:
-            info.addWidget(link_button("去设置里编辑资料 / B站 UID",
-                                       lambda: self.w.show_page("settings")))
-        hl.addLayout(info, 1)
+            hl.addLayout(br, 1, 1, 1, 2)
+
+        connections = QHBoxLayout()
+        connections.setSpacing(8)
+        for key, title, name in (("following", "关注", "profileFollowing"),
+                                 ("followers", "粉丝", "profileFollowers")):
+            action = (lambda k=key: self.w.open_connections(k)) if is_self else None
+            connections.addWidget(connection_tile(title, st.get(key) or 0, name, action), 1)
+        hl.addLayout(connections, 0, 2, Qt.AlignVCenter)
         v.addWidget(head)
 
         stats = QHBoxLayout()
-        rating_txt = (f"{st.get('avg_rating')} · {st.get('rating_count', 0)} 人"
-                      if st.get("avg_rating") is not None else "—")
-        for k, val in (("蓝图", st.get("blueprints", 0)), ("总使用", st.get("uses", 0)),
-                       ("评分", rating_txt), ("积分", u.get("points") if is_self else None),
-                       ("作者经验", u.get("author_exp", 0))):
-            if val is None:
-                continue
-            box = QFrame()
-            box.setProperty("card", True)
-            box.setMinimumWidth(0)
-            box.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            bl = QVBoxLayout(box)
-            bl.setContentsMargins(12, 8, 12, 8)
-            bl.addWidget(lbl(str(val), "h2"))
-            bl.addWidget(lbl(k, "muted"))
-            stats.addWidget(box, 1)
-        v.addLayout(stats)
-        v.addWidget(lbl("我的蓝图" if is_self else "TA 的蓝图", "h2"))
+        stats.setSpacing(10)
         bps = r.get("blueprints") or []
+        total = st.get("blueprints") or r.get("blueprint_total") or len(bps)
+        stats.addWidget(profile_stat("蓝图", total), 1)
+        stats.addWidget(profile_stat("总使用", st.get("uses") or 0), 1)
+        stats.addWidget(profile_stat("评分", st.get("avg_rating"), rating_count=st.get("rating_count") or 0), 1)
+        if is_self and u.get("points") is not None:
+            stats.addWidget(profile_stat("积分", u["points"]), 1)
+        stats.addWidget(profile_stat("作者经验", u.get("author_exp") or 0), 1)
+        v.addLayout(stats)
+        heading = QHBoxLayout()
+        heading.addWidget(lbl("我的蓝图" if is_self else "TA 的蓝图", "h2"))
+        heading.addStretch()
+        if bps and total > len(bps):
+            heading.addWidget(lbl(f"展示 {len(bps)} 张", "muted"))
+        v.addLayout(heading)
         if not bps:
-            v.addWidget(lbl("TA 还没有发布蓝图。", "muted"))
+            empty = QFrame()
+            empty.setObjectName("profileEmpty")
+            empty.setStyleSheet("QFrame#profileEmpty { background: #091c24; border: 1px dashed #26434f;"
+                                "border-radius: 14px; }")
+            layout = QVBoxLayout(empty)
+            layout.setContentsMargins(16, 32, 16, 32)
+            layout.setSpacing(12)
+            icon = QLabel()
+            icon.setPixmap(QIcon(str(asset_path("icons/planetary-icon-80.png"))).pixmap(46, 46))
+            layout.addWidget(icon, 0, Qt.AlignHCenter)
+            message = "你还没有发布蓝图。" if is_self else "TA 还没有发布蓝图。"
+            layout.addWidget(lbl(message, "muted"), 0, Qt.AlignHCenter)
+            v.addWidget(empty)
         else:
             grid = QGridLayout()
             grid.setSpacing(12)
@@ -3575,14 +3302,15 @@ class ProfilePage(QWidget):
         for key, value in changes.items():
             setattr(self, "uploads_" + key, value)
         self.uploads_page = 1
-        self.active_tab = 2
+        self.active_tab = ProfileTab.UPLOADS
         self.refresh()
 
     def reset_account(self) -> None:
         self.request.invalidate()
         self._tabs = None
         set_scroll_content(self.scroll, QWidget())
-        self.active_tab = 0
+        self.active_tab = ProfileTab.OVERVIEW
+        self._origin = None
         self._uploads_total = 0
         self.uploads_q = ""
         self.uploads_kind = ""
@@ -3595,64 +3323,14 @@ class ProfilePage(QWidget):
 
     def _reset_uploads_filters(self) -> None:
         self.reset_account()
-        self.active_tab = 2
+        self.active_tab = ProfileTab.UPLOADS
         self.refresh()
 
     def _self_uploads_go(self, delta: int) -> None:
         pages = max(1, (self._uploads_total + 29) // 30)
         self.uploads_page = max(1, min(pages, self.uploads_page + delta))
-        self.active_tab = 2
+        self.active_tab = ProfileTab.UPLOADS
         self.refresh()
-
-    def _self_follows_tab(self, following, followers) -> QWidget:
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        host = QWidget()
-        v = QVBoxLayout(host)
-        v.setContentsMargins(0, 8, 8, 8)
-        v.setSpacing(8)
-
-        def section(title: str, users: list[dict], empty_text: str = "") -> None:
-            v.addWidget(lbl(f"{title}（{len(users)}）", "h2"))
-            if not users and empty_text:
-                v.addWidget(lbl(empty_text, "muted"))
-            for u in users:
-                card = QFrame()
-                card.setProperty("card", True)
-                h = QHBoxLayout(card)
-                h.setContentsMargins(12, 8, 12, 8)
-                av = QLabel()
-                av.setPixmap(make_avatar_pixmap(u, 46))
-                av.setFixedSize(46, 46)
-                h.addWidget(av)
-                info = QVBoxLayout()
-                info.addWidget(lbl(sponsor_name_html(u.get("display_name") or u.get("username") or "",
-                                                  bool(u.get("sponsor_active"))), "h3", rich=True))
-                lv = self.w.level_names.get(int(u.get("level") or 5), str(u.get("level") or 5))
-                info.addWidget(lbl(f"@{u.get('username','')} · {lv} · "
-                                   f"{u.get('author_level_name') or ''}", "muted"))
-                if u.get("bio"):
-                    info.addWidget(lbl(u["bio"], "muted"))
-                h.addLayout(info, 1)
-                h.addWidget(link_button("去主页 →",
-                                        lambda uid=int(u["id"]): self.w.open_profile(uid)))
-                v.addWidget(card)
-
-        section("我关注的人", following, "还没有。去别人的主页点「关注」就能在这里看到。")
-        v.addSpacing(8)
-        section("关注我的人", followers)
-        v.addStretch(1)
-        scroll.setWidget(host)
-        return scroll
-
-    def _self_local_tab(self, local) -> QWidget:
-        box = QWidget()
-        v = QVBoxLayout(box)
-        v.setContentsMargins(0, 8, 0, 0)
-        v.addWidget(self.w.me_page._local_tab(local), 1)
-        v.addWidget(button("打开设置（蓝图库备份与恢复）", "ghost",
-                           lambda: self.w.show_page("settings")))
-        return box
 
     @staticmethod
     def _placeholder(text: str) -> QWidget:
@@ -3969,7 +3647,7 @@ class ArbitrationPage(QWidget):
         v.setContentsMargins(0, 4, 8, 8)
         v.setSpacing(10)
         if not cases:
-            v.addWidget(lbl("还没有裁决案例。作者对举报有异议时，可以在「我的 → 举报与反馈」里申请裁决。",
+            v.addWidget(lbl("还没有裁决案例。作者对举报有异议时，可以在「个人主页 → 举报与反馈」里申请裁决。",
                             "muted", wrap=True))
         for case in cases:
             v.addWidget(self._case_card(case))
@@ -4117,11 +3795,26 @@ class SettingsPage(QWidget):
         super().__init__()
         self.w = window
         self._content: QWidget | None = None
+        self._local: QVBoxLayout | None = None
+        self._paths_changed = False
         self.area = QVBoxLayout(self)
         self.area.setContentsMargins(28, 22, 28, 18)
         self.area.setSpacing(8)
 
+    def clear_passwords(self):
+        for field in self.findChildren(QLineEdit):
+            if field.echoMode() == QLineEdit.Password:
+                field.setText("")  # 同时清空撤销记录。
+
+    def resume(self, point):
+        # 从主页逐级返回时保留同一账号尚未提交的输入。账号切换会清空返回路径。
+        if not self._paths_changed:
+            self._refresh_local()
+        restore_after_layout(self, point, self._content)
+
     def _set(self, widget: QWidget) -> None:
+        self._local = None
+        self._paths_changed = False
         if self._content is not None:
             self.area.removeWidget(self._content)
             self._content.hide()
@@ -4130,135 +3823,354 @@ class SettingsPage(QWidget):
         self._content = widget
         self.area.addWidget(widget, 1)
 
+    @staticmethod
+    def _section(column: QVBoxLayout, title: str) -> QVBoxLayout:
+        card = QFrame()
+        card.setProperty("card", True)
+        body = QVBoxLayout(card)
+        body.setContentsMargins(18, 14, 18, 14)
+        body.setSpacing(8)
+        body.addWidget(lbl(title, "h2"))
+        column.addWidget(card)
+        return body
+
+    @staticmethod
+    def _path(column: QVBoxLayout, name: str, text: str) -> None:
+        # 超长的连续路径可横向选择和复制，避免撑宽整个设置页。
+        row = QHBoxLayout()
+        row.addWidget(lbl(name, "muted"))
+        path = QLineEdit(text)
+        path.setReadOnly(True)
+        path.setAccessibleName(name)
+        path.setToolTip(literal_text(text))
+        path.setCursorPosition(0)
+        row.addWidget(path, 1)
+        column.addLayout(row)
+
     def refresh(self) -> None:
-        u = self.w.user
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
+        self._set(scroll)
         host = QWidget()
         v = QVBoxLayout(host)
         v.setContentsMargins(0, 0, 8, 8)
         v.setSpacing(10)
         v.addWidget(lbl("设置", "h1"))
-        v.addWidget(lbl("账号、本机数据、版本信息。", "muted"))
 
-        # -------- 账号
-        acc = QFrame()
-        acc.setProperty("card", True)
-        al = QVBoxLayout(acc)
-        al.setContentsMargins(18, 14, 18, 14)
-        al.setSpacing(8)
-        al.addWidget(lbl("账号", "h2"))
-        if not u:
-            al.addWidget(lbl("先登录，才能改昵称和密码。", "muted"))
-            row = QHBoxLayout()
-            row.addWidget(button("登录 / 注册", "primary", self.w.open_login))
-            row.addStretch(1)
-            al.addLayout(row)
+        self._account_controls(v)
+
+        if getattr(self.w.backend, "local_enabled", True):
+            data = self._section(v, "本机数据")
+            self._path(data, "蓝图库目录", str(self.w.data_dir))
+            data.addWidget(lbl("当前蓝图库包含 SQLite 数据库和 uploads 原件目录。", "muted", wrap=True))
+            data.addWidget(button("打开数据目录", "ghost", self._open_data_dir), 0, Qt.AlignLeft)
+            v.addWidget(LibraryPanel(self.w))
+            self._local = QVBoxLayout()
+            v.addLayout(self._local)
+            self._refresh_local()
         else:
-            al.addWidget(lbl(f"@{u.get('username', '')} · {u.get('display_name', '')} · "
-                             f"{self.w.level_name_of(u)}", "muted"))
-            avrow = QHBoxLayout()
-            avlab = QLabel()
-            avlab.setPixmap(make_avatar_pixmap(u, 64))
-            avlab.setFixedSize(64, 64)
-            avrow.addWidget(avlab)
-            avrow.addWidget(button("上传头像…", "ghost", self._pick_avatar))
-            for _i in (1, 2, 3):
-                avrow.addWidget(button(f"默认头像 {_i}", "ghost",
-                                      lambda i=_i: self._set_default_avatar(i)))
-            avrow.addStretch(1)
-            al.addLayout(avrow)
-            row = QHBoxLayout()
-            row.addWidget(lbl(f"昵称（最多 {MAX_NICKNAME} 字）", "muted"))
-            disp = QLineEdit(u.get("display_name") or u.get("username") or "")
-            disp.setAccessibleName("昵称")
-            if len(disp.text()) > MAX_NICKNAME:
-                disp.setToolTip(f"原昵称可保留，改名时请使用 1～{MAX_NICKNAME} 个字符。")
-            disp.setMaximumWidth(280)
-            row.addWidget(disp)
-            buid = QLineEdit(u.get("bilibili_uid") or "")
-            buid.setPlaceholderText("只填 B站 UID 纯数字")
-            buid.setMaximumWidth(160)
-            row.addWidget(lbl("B站 UID", "muted"))
-            row.addWidget(buid)
-            bio = QLineEdit(u.get("bio") or "")
-            bio.setPlaceholderText("签名（别人能在你的主页看到）")
-            bio.setMaximumWidth(260)
-            row.addWidget(bio)
-            row.addWidget(button("保存昵称 / 签名", "ghost",
-                                 lambda: self._save_profile(disp, bio, buid)))
-            row.addStretch(1)
-            al.addLayout(row)
-            al.addWidget(lbl("填写 1～15 位正整数 UID 后自动生成 B 站主页链接，留空可清除。", "muted"))
-            al.addWidget(link_button("我的个人主页 →",
-                                     lambda: self.w.open_profile(int(u["id"]))))
-            al.addWidget(lbl("勾选「记住登录状态」后，本机最多保留 30 天。切换账号请先点左下角「退出登录」。", "muted"))
-            row = QHBoxLayout()
-            oldp = QLineEdit()
-            oldp.setEchoMode(QLineEdit.Password)
-            oldp.setPlaceholderText("原密码")
-            oldp.setMaximumWidth(180)
-            newp = QLineEdit()
-            newp.setEchoMode(QLineEdit.Password)
-            newp.setPlaceholderText("新密码（至少 6 位）")
-            newp.setMaximumWidth(180)
-            newp2 = QLineEdit()
-            newp2.setEchoMode(QLineEdit.Password)
-            newp2.setPlaceholderText("再输一遍新密码")
-            newp2.setMaximumWidth(180)
-            row.addWidget(oldp)
-            row.addWidget(newp)
-            row.addWidget(newp2)
-            row.addWidget(button("修改密码", "ghost",
-                                 lambda: self._change_password(oldp, newp, newp2)))
-            row.addStretch(1)
-            al.addLayout(row)
-            al.addWidget(lbl("改密码后，别的设备上的登录会失效；本机还是登录状态。", "muted"))
-        v.addWidget(acc)
+            v.addWidget(lbl("当前服务未开启本机功能。", "muted"))
 
-        # -------- 本机 / 数据
-        try:
-            local = self.w.api.get("/api/local/status")
-        except ApiError:
-            local = None
-        dat = QFrame()
-        dat.setProperty("card", True)
-        dl = QVBoxLayout(dat)
-        dl.setContentsMargins(18, 14, 18, 14)
-        dl.setSpacing(8)
-        dl.addWidget(lbl("本机数据", "h2"))
-        p = lbl(str(self.w.data_dir))
-        p.setProperty("role", "path")
-        p.setWordWrap(True)
-        p.setTextInteractionFlags(Qt.TextSelectableByMouse)
-        dl.addWidget(p)
-        row = QHBoxLayout()
-        row.addWidget(button("打开数据目录", "ghost", self._open_data_dir))
-        row.addStretch(1)
-        dl.addLayout(row)
-        if local:
-            loc = local.get("location") or {}
-            pg = loc.get("game_dir") or loc.get("game_detected") or ""
-            dl.addWidget(lbl(f"当前蓝图目录：{loc.get('blueprint_dir', '—')}", "muted", wrap=True))
-            dl.addWidget(lbl("戴森球一键应用插件：" +
-                             ("已装" if dysonmod.is_plugin_installed(pg) else "未装"), "muted"))
-        dl.addWidget(lbl("数据都在本机：SQLite 数据库 + uploads 文件夹。没有联网上传。", "muted"))
-        v.addWidget(dat)
-        v.addWidget(LibraryPanel(self.w))
-
-        # -------- 关于
-        ab = QFrame()
-        ab.setProperty("card", True)
-        bl = QVBoxLayout(ab)
-        bl.setContentsMargins(18, 14, 18, 14)
-        bl.setSpacing(4)
-        bl.addWidget(lbl("关于", "h2"))
-        bl.addWidget(lbl(f"DSP 蓝图库 v{__version__} · 戴森球计划蓝图管理平台 · 桌面版", "muted"))
-        bl.addWidget(lbl("数据目录、迁移撤销、插件说明都放在项目的 docs 文件夹里。", "muted"))
-        v.addWidget(ab)
+        about = self._section(v, "关于")
+        about.addWidget(lbl(f"DSP 蓝图库 v{__version__} · 戴森球计划蓝图管理平台 · 桌面版", "muted"))
+        about.addWidget(lbl("数据目录、迁移撤销和插件说明见项目的 docs 文件夹。", "muted"))
         v.addStretch(1)
         scroll.setWidget(host)
-        self._set(scroll)
+
+    @staticmethod
+    def _profile_values(user: dict) -> tuple[str, str, str]:
+        return (user.get("display_name") or user.get("username") or "",
+                user.get("bio") or "", user.get("bilibili_uid") or "")
+
+    def _account_controls(self, column: QVBoxLayout) -> None:
+        u = self.w.user
+        al = self._section(column, "账号")
+        if not u:
+            al.addWidget(lbl("登录后可修改个人资料和密码。", "muted"))
+            al.addWidget(button("登录 / 注册", "primary", self.w.open_login), 0, Qt.AlignLeft)
+            return
+        user_row = QHBoxLayout()
+        user_row.addWidget(lbl(f"@{u.get('username', '')} · {self.w.level_name_of(u)}", "muted"))
+        user_row.addStretch(1)
+        user_row.addWidget(link_button("我的个人主页 →", lambda: self.w.open_profile(int(u["id"]))))
+        al.addLayout(user_row)
+        if permissions.level_of(u) == 6:
+            al.addWidget(lbl("游客账号仅可浏览。", "muted"))
+            return
+
+        disp, bio, buid = (QLineEdit(value) for value in self._profile_values(u))
+        photo = QLabel()
+        photo.setAccessibleName("当前头像")
+        photo.setPixmap(make_avatar_pixmap(u, 64))
+        photo.setFixedSize(64, 64)
+
+        def save_avatar(value):
+            if (self.w.user or {}).get("id") == u["id"]:
+                self._save_avatar(value, photo, (disp, bio, buid))
+
+        avatars = QHBoxLayout()
+        avatars.addWidget(photo)
+        avatars.addWidget(button("上传头像…", "ghost", lambda: self._pick_avatar(save_avatar)))
+        for number in (1, 2, 3):
+            avatars.addWidget(button(f"默认头像 {number}", "ghost", lambda n=number: save_avatar(f"default:{n}")))
+        avatars.addStretch(1)
+        al.addLayout(avatars)
+
+        form = QGridLayout()
+        disp.setAccessibleName("昵称")
+        if len(disp.text()) > MAX_NICKNAME:
+            disp.setToolTip(f"原昵称可保留，改名时请使用 1～{MAX_NICKNAME} 个字符。")
+        buid.setAccessibleName("B站 UID")
+        buid.setPlaceholderText("1～15 位正整数")
+        bio.setAccessibleName("签名")
+        bio.setPlaceholderText("签名会展示在你的个人主页")
+        bio.setCursorPosition(0)
+        form.addWidget(lbl(f"昵称（最多 {MAX_NICKNAME} 字）", "muted"), 0, 0)
+        form.addWidget(disp, 0, 1)
+        form.addWidget(lbl("B站 UID", "muted"), 0, 2)
+        form.addWidget(buid, 0, 3, 1, 2)
+        form.addWidget(lbl("签名", "muted"), 1, 0)
+        form.addWidget(bio, 1, 1, 1, 3)
+        form.addWidget(button("保存资料", "ghost", lambda: self._save_profile(disp, bio, buid)), 1, 4)
+        form.setColumnStretch(1, 1)
+        form.setColumnStretch(3, 1)
+        al.addLayout(form)
+        al.addWidget(lbl("填写 UID 后，个人主页会显示 B 站主页链接。留空可清除链接。", "muted", wrap=True))
+        al.addWidget(hline())
+
+        row = QHBoxLayout()
+        oldp, newp, newp2 = QLineEdit(), QLineEdit(), QLineEdit()
+        for field, name in ((oldp, "原密码"), (newp, "新密码"), (newp2, "确认新密码")):
+            field.setEchoMode(QLineEdit.Password)
+            field.setAccessibleName(name)
+            field.setPlaceholderText(name)
+            row.addWidget(field, 1)
+        newp.setPlaceholderText("新密码（至少 6 位）")
+        row.addWidget(button("修改密码", "ghost", lambda: self._change_password(oldp, newp, newp2)))
+        al.addLayout(row)
+        al.addWidget(lbl("修改密码会让其他设备退出登录。本机勾选「记住登录状态」后最多保留 30 天，切换账号请先退出登录。",
+                         "muted", wrap=True))
+
+    def _refresh_local(self) -> None:
+        if self._local is None:
+            return
+        # 仅替换本机分区，保留账号输入和页面滚动位置。
+        self._paths_changed = False
+        while self._local.count():
+            card = self._local.takeAt(0).widget()
+            card.hide()
+            card.setParent(None)
+            card.deleteLater()
+        info = self._section(self._local, "本机 · 蓝图目录")
+        if permissions.level_of(self.w.user) == 6:
+            info.addWidget(lbl("请使用非游客账号登录，再设置游戏目录、同步订阅或迁移游戏数据。", "muted", wrap=True))
+            return
+        try:
+            local = self.w.api.get("/api/local/status")
+        except ApiError as exc:
+            if exc.status != 404:
+                error = lbl(f"无法读取本机状态：{exc.message}", "err", wrap=True)
+                error.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+                error.setToolTip(literal_text(exc.message))
+                info.addWidget(error)
+                info.addWidget(button("重试", "ghost", self._refresh_local), 0, Qt.AlignLeft)
+                return
+            local = None
+        if (not isinstance(local, dict) or not local.get("enabled", True)
+                or not isinstance(local.get("location"), dict) or not local["location"]):
+            info.addWidget(lbl("当前服务未开启本机功能。", "muted"))
+            return
+
+        loc = local["location"]
+        game = loc.get("game_dir") or loc.get("game_detected") or ""
+        game_setting = local.get("game_dir_setting") or ""
+        manual = local.get("manual_blueprint_dir") or ""
+        source = {"path.txt": r"Configs\path.txt 指定", "default": "默认文档目录",
+                  "manual": "手动指定"}.get(loc.get("source"), "当前目录")
+        state = "目录存在" if loc.get("exists") else "目录尚未创建"
+        info.addWidget(lbl(f"{source} · {state}", "ok" if loc.get("exists") else "muted"))
+        if not manual or loc.get("blueprint_dir") != manual:
+            self._path(info, "当前蓝图目录", loc.get("blueprint_dir") or "—")
+        if game and game_setting != game:
+            self._path(info, "检测到的游戏目录", game)
+        if loc.get("override_raw"):
+            self._path(info, "path.txt", loc["override_raw"])
+        plugin = "未检测到游戏目录，请在下方手动填写"
+        if game:
+            plugin = ("已装" if dysonmod.is_plugin_installed(game) else
+                      "未装（可在戴森球蓝图详情页点「在游戏里应用」安装）")
+        info.addWidget(lbl("戴森球一键应用插件：" + plugin, "muted", wrap=True))
+        if local.get("game_running"):
+            info.addWidget(lbl("游戏正在运行，请关闭游戏后再迁移或撤销。", "err"))
+        sync = self._sync_controls(info, local)
+
+        settings = self._section(self._local, "手动设置目录")
+        settings.addWidget(lbl("留空时自动查找。手动指定的蓝图目录优先于游戏配置。", "muted", wrap=True))
+        settings.addWidget(lbl("游戏目录", "muted"))
+        game_edit = QLineEdit(game_setting)
+        game_edit.setAccessibleName("游戏目录")
+        game_edit.setPlaceholderText(r"例如 G:\SteamLibrary\steamapps\common\Dyson Sphere Program")
+        settings.addWidget(game_edit)
+        settings.addWidget(lbl("手动指定蓝图目录", "muted"))
+        bp_edit = QLineEdit(manual)
+        bp_edit.setAccessibleName("手动指定蓝图目录")
+        bp_edit.setPlaceholderText(r"例如 H:\DSP BP\Dyson Sphere Program\Blueprint")
+        settings.addWidget(bp_edit)
+        row = QHBoxLayout()
+        row.addWidget(button("保存设置", "ghost", lambda: self._save_local(game_edit, bp_edit)))
+        def reset_paths():
+            game_edit.setText(game_setting)
+            bp_edit.setText(manual)
+
+        reset = link_button("还原输入", reset_paths)
+        hint = lbl("目录已修改，请先保存或还原，再同步、迁移或撤销。", "err", wrap=True)
+        row.addWidget(reset)
+        row.addWidget(hint)
+        row.addStretch(1)
+        settings.addLayout(row)
+        writes = [sync, *self._migration_controls(local)]
+
+        def check_paths():
+            self._paths_changed = game_edit.text() != game_setting or bp_edit.text() != manual
+            reset.setVisible(self._paths_changed)
+            hint.setVisible(self._paths_changed)
+            for action in writes:
+                action.setEnabled(not self._paths_changed)
+
+        game_edit.textChanged.connect(check_paths)
+        bp_edit.textChanged.connect(check_paths)
+        check_paths()
+
+    def _sync_controls(self, info: QVBoxLayout, local: dict) -> QPushButton:
+        report = local.get("last_sync")
+        try:
+            last = fmt_time(local.get("last_sync_at")) if local.get("last_sync_at") else "还没同步过"
+            summary = f"上次同步  {last}"
+            issues = 0
+            if report:
+                issues = sum(len(report.get(k) or []) for k in ("missing_source", "errors"))
+                preserved = len(report.get("preserved") or [])
+                summary += (f"    ·    新增 {len(report['installed'])}    已有 {report['unchanged']}"
+                            f"    移除 {len(report['removed'])}    保留 {preserved}    异常 {issues}")
+            info.addWidget(lbl(summary, "err" if issues else "muted", wrap=True))
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError, OSError):
+            report = None
+            info.addWidget(lbl("上次同步记录不完整，无法显示。", "err"))
+        row = QHBoxLayout()
+        row.setSpacing(14)
+        sync = button("立即同步订阅", "primary", lambda: _sync_library(self.w, self._refresh_local))
+        row.addWidget(sync)
+        if report:
+            row.addWidget(link_button("查看上次同步结果", lambda: self._saved_report(report)))
+        row.addStretch(1)
+        info.addLayout(row)
+        return sync
+
+    def _saved_report(self, report: dict) -> None:
+        try:
+            _show_sync_result(self.w, report)
+        except (KeyError, TypeError):
+            QMessageBox.warning(self, "无法查看", "上次同步记录不完整，无法显示。")
+
+    def _migration_controls(self, local: dict) -> list[QPushButton]:
+        ml = self._section(self._local, "迁移游戏数据")
+        ml.addWidget(lbl("先关闭游戏，确认手动蓝图目录与游戏使用的目录一致，再选一个新建的空文件夹。\n"
+                         "蓝图、存档、机甲外观等会复制到新位置，游戏将改用新位置。旧文件保留，请妥善保管配置备份。",
+                         "muted", wrap=True))
+        row = QHBoxLayout()
+        loc = local["location"]
+        migrate = button("选择空文件夹并迁移…", "gold", lambda: self._pick_migrate(loc))
+        row.addWidget(migrate)
+        ml.addLayout(row)
+        actions = [migrate]
+        undo = local.get("undo_migration")
+        if not undo:
+            ml.addWidget(lbl("现在没有可撤销的迁移。", "muted"))
+        elif not isinstance(undo, dict) or not all(isinstance(undo.get(k), str) and undo[k]
+                                                   for k in ("old_docs_root", "new_docs_root")):
+            ml.addWidget(lbl("上次迁移记录不完整，无法撤销。", "err"))
+        else:
+            restore = button("撤销上次迁移", "ghost", lambda: self._undo_migration(undo["old_docs_root"]))
+            actions.append(restore)
+            row.addWidget(restore)
+            self._path(ml, "原数据目录", undo["old_docs_root"])
+            if undo["new_docs_root"] != loc.get("override_raw"):
+                self._path(ml, "迁移后目录", undo["new_docs_root"])
+            ml.addWidget(lbl("撤销会恢复旧配置，新目录里的存档不会自动搬回。", "muted", wrap=True))
+        row.addStretch(1)
+        return actions
+
+    def _save_local(self, game_edit: QLineEdit, bp_edit: QLineEdit) -> None:
+        try:
+            self.w.api.post("/api/local/settings", {
+                "game_dir": game_edit.text().strip(),
+                "manual_blueprint_dir": bp_edit.text().strip(),
+            })
+            self.w.statusBar().showMessage("本机设置已保存", 4000)
+            self._refresh_local()
+        except ApiError as exc:
+            QMessageBox.warning(self, "保存失败", literal_text(exc.message))
+
+    def _pick_migrate(self, loc: dict) -> None:
+        docs = loc.get("docs_root")
+        start = str(Path(docs).parent) if docs else ""
+        new_root = QFileDialog.getExistingDirectory(self, "选择新的数据目录位置", start)
+        if not new_root:
+            return
+        try:
+            if any(x.name.lower() != "desktop.ini" for x in Path(new_root).iterdir()):
+                QMessageBox.information(self, "请选一个空文件夹",
+                                        "这个文件夹里已经有东西了。请在硬盘里新建一个空文件夹再选。\n"
+                                        "空文件夹里不要放别的东西。")
+                return
+        except OSError as exc:
+            QMessageBox.warning(self, "读不了这个文件夹", literal_text(str(exc)))
+            return
+        self._migrate(new_root)
+
+    def _undo_migration(self, old: str) -> None:
+        ok = QMessageBox.question(
+            self, "撤销上次迁移",
+            literal_text(f"会让游戏回到原来的数据位置：\n{old}\n\n"
+                         "请先关闭游戏。新位置的文件会保留，迁移后新增的存档不会自动搬回。确认撤销？"),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ok != QMessageBox.Yes:
+            return
+        api = self.w.api
+
+        def done(rep):
+            QMessageBox.information(
+                self.w, "已撤销迁移",
+                literal_text(f"已恢复原数据目录\n{rep.get('restored_docs_root', '')}\n\n"
+                             f"蓝图目录\n{rep.get('restored_blueprint_dir', '')}"))
+            _sync_warnings(self.w, rep, "已撤销迁移")
+            self._refresh_local()
+
+        run_operation(self.w, "撤销迁移", "正在恢复原目录和订阅记录。",
+                      lambda _: api.post("/api/local/migrate/undo", {}, timeout=3600), done)
+
+    def _migrate(self, new_root: str) -> None:
+        ok = QMessageBox.question(
+            self, "确认迁移",
+            literal_text(f"程序会把你的蓝图、存档、机甲外观等数据复制到：\n{new_root}\n\n"
+                         "然后把游戏指向新位置。旧位置的文件不删。游戏要先关掉。继续？"),
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ok != QMessageBox.Yes:
+            return
+        api = self.w.api
+
+        def done(rep):
+            QMessageBox.information(
+                self.w, "迁移完成",
+                literal_text(f"复制了 {rep.get('files', 0)} 个文件（{fmt_bytes(rep.get('bytes'))}）。\n"
+                             f"新蓝图目录\n{rep.get('new_blueprint_dir', '')}\n\n"
+                             f"旧目录已保留\n{rep.get('old_blueprint_dir', '')}\n\n"
+                             f"path.txt 备份  {rep.get('path_backup') or '原先未设置'}"))
+            _sync_warnings(self.w, rep, "迁移完成")
+            self._refresh_local()
+
+        run_operation(self.w, "迁移游戏数据", "正在复制并核对游戏数据，请保持游戏关闭。",
+                      lambda _: api.post("/api/local/migrate", {"new_docs_root": new_root}, timeout=3600), done)
 
     def _open_data_dir(self) -> None:
         path = str(self.w.data_dir)
@@ -4267,15 +4179,16 @@ class SettingsPage(QWidget):
 
     def _save_profile(self, edit: QLineEdit, bio: QLineEdit | None = None,
                       buid: QLineEdit | None = None) -> None:
-        user = self.w.user or {}
-        current = user.get("display_name") or user.get("username") or ""
+        current, old_bio, old_uid = self._profile_values(self.w.user or {})
         try:
             name = nickname(edit.text(), current=current)
             body = {"display_name": name} if name != current else {}
-            if bio is not None:
-                body["bio"] = bio.text().strip()
-            if buid is not None and buid.text().strip() != (user.get("bilibili_uid") or ""):
-                body["bilibili_uid"] = buid.text().strip()
+            for key, field, old in (("bio", bio, old_bio), ("bilibili_uid", buid, old_uid)):
+                if field is not None and field.text() != old and field.text().strip() != old:
+                    body[key] = field.text().strip()
+            if not body:
+                self.w.statusBar().showMessage("个人资料没有变化", 3000)
+                return
             r = self.w.api.post("/api/account/profile", body)
         except NicknameError as exc:
             QMessageBox.warning(self, "昵称不符合要求", str(exc))
@@ -4284,26 +4197,38 @@ class SettingsPage(QWidget):
         except ApiError as exc:
             QMessageBox.warning(self, "改不了", exc.message)
             return
-        self.w.set_user(r["user"])
+        saved = r["user"]
+        self.w.set_user(saved)
+        for field, value in zip((edit, bio, buid), self._profile_values(saved)):
+            if field is not None:
+                field.setText(value)
+                field.setCursorPosition(0)
         self.w.statusBar().showMessage("个人资料已保存", 3000)
-        self.refresh()
 
-    def _set_default_avatar(self, n: int) -> None:
+    def _save_avatar(self, avatar: str, photo: QLabel, fields: tuple[QLineEdit, ...]) -> None:
+        before = self._profile_values(self.w.user)
         try:
-            r = self.w.api.post("/api/account/avatar", {"avatar": f"default:{n}"})
-            self.w.set_user(r["user"])
-            self.refresh()
+            saved = self.w.api.post("/api/account/avatar", {"avatar": avatar})["user"]
         except ApiError as exc:
             QMessageBox.warning(self, "换不了头像", exc.message)
+            return
+        self.w.set_user(saved)
+        photo.setPixmap(make_avatar_pixmap(saved, 64))
+        # 其他客户端可能已经修改了资料。只更新仍与原值相同的输入。
+        for field, old, new in zip(fields, before, self._profile_values(saved)):
+            if field.text() == old and old != new:
+                field.setText(new)
+                field.setCursorPosition(0)
 
-    def _pick_avatar(self) -> None:
+    def _pick_avatar(self, save_avatar) -> None:
         path, _ = QFileDialog.getOpenFileName(
             self, "选择头像", "", "图片 (*.png *.jpg *.jpeg *.gif *.webp);;所有文件 (*)")
         if not path:
             return
         p = Path(path)
         try:
-            data = p.read_bytes()
+            with p.open("rb") as source:
+                data = source.read(700_001)
         except OSError as exc:
             QMessageBox.warning(self, "读不了", str(exc))
             return
@@ -4317,12 +4242,7 @@ class SettingsPage(QWidget):
             QMessageBox.information(self, "格式不对", "头像用 PNG / JPG / GIF / WebP。")
             return
         avatar = "data:image/" + mime + ";base64," + base64.b64encode(data).decode("ascii")
-        try:
-            r = self.w.api.post("/api/account/avatar", {"avatar": avatar})
-            self.w.set_user(r["user"])
-            self.refresh()
-        except ApiError as exc:
-            QMessageBox.warning(self, "换不了头像", exc.message)
+        save_avatar(avatar)
 
     def _change_password(self, oldp: QLineEdit, newp: QLineEdit, newp2: QLineEdit) -> None:
         if newp.text() != newp2.text():

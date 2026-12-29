@@ -162,12 +162,12 @@ class DesktopSmokeTest(unittest.TestCase):
         p = self.win.profile_page
         self._wait_for(p)
         tabs = p.scroll.widget()
-        tabs.setCurrentIndex(2)
+        tabs.setCurrentIndex(1)
         self._wait_for(p)
         p._uploads_set_filter(q="不存在的投稿搜索词")
         self._wait_for(p)
         tabs = p.scroll.widget()
-        lines = [x for x in tabs.widget(2).findChildren(QLineEdit)
+        lines = [x for x in tabs.currentWidget().findChildren(QLineEdit)
                  if "搜我的投稿" in x.placeholderText()]
         self.assertTrue(lines)
         import shiboken6
@@ -180,7 +180,7 @@ class DesktopSmokeTest(unittest.TestCase):
         p.uploads_kind = "factory"
         p.uploads_sort = "new"
         self.assertTrue(any(b.text() == "全部重置"
-                            for b in tabs.widget(2).findChildren(QPushButton)))
+                            for b in tabs.currentWidget().findChildren(QPushButton)))
         p._reset_uploads_filters()
         self._wait_for(p)
         self.assertEqual((p.uploads_q, p.uploads_kind, p.uploads_sort),

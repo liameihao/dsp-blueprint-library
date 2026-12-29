@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from enum import IntEnum
 from urllib.parse import urlencode
 
 from .api import ApiError
@@ -36,13 +37,16 @@ def fetch_detail(api, bp_id: int):
     return bp, local
 
 
+class ProfileTab(IntEnum):
+    OVERVIEW = 0
+    UPLOADS = 1
+    FEEDBACK = 2
+    SUBSCRIPTIONS = 3
+
+
 def fetch_profile(api, uid: int, tab: int, filters: dict):
     """只读取当前标签的数据，访问其他作者时仅使用公开资料接口。"""
-    if tab == 1:
-        following = api.get(f"/api/users/{uid}/following").get("users") or []
-        followers = api.get(f"/api/users/{uid}/followers").get("users") or []
-        return following, followers
-    if tab == 2:
+    if tab == ProfileTab.UPLOADS:
         views = api.get("/api/tag-views").get("views") or []
         facets = api.get("/api/facets?" + urlencode({"kind": filters["kind"], "q": filters["q"]}))
         name = filters.pop("tag_view")
@@ -52,10 +56,8 @@ def fetch_profile(api, uid: int, tab: int, filters: dict):
             filters[field] = criteria.get(field) or ""
         data = api.get("/api/me/uploads?" + urlencode(filters))
         return views, facets, data
-    if tab == 3:
+    if tab == ProfileTab.FEEDBACK:
         return api.get("/api/my/feedback")
-    if tab == 4:
+    if tab == ProfileTab.SUBSCRIPTIONS:
         return api.get("/api/me/subscriptions").get("items") or []
-    if tab == 5:
-        return api.get("/api/local/status")
     return api.get(f"/api/users/{uid}")

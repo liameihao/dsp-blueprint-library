@@ -30,11 +30,13 @@ class ReturnPoint:
     offset: int = 0
     tab: int = 0
     inner_offset: int = 0
+    connection_kind: str = ""
 
     @classmethod
     def capture(cls, window):
         key = window.current_key
-        names = {"personal": "收藏与历史", "catalog": "蓝图广场", "detail": "蓝图详情", "profile": "个人主页",
+        names = {"personal": "收藏与历史", "catalog": "蓝图广场", "detail": "蓝图详情",
+                 "profile": "个人主页", "connections": "关注与粉丝",
                  "arbitration": "裁决庭", "wallet": "积分商城", "settings": "设置"}
         if key not in names:
             return None
@@ -46,6 +48,9 @@ class ReturnPoint:
             point.identity = page.bp_id
         elif key == "profile":
             point.identity = page.uid
+        elif key == "connections":
+            point.connection_kind = page.kind
+            point.label = page.title.text()
         # 设置和商城没有 scroll 属性，page.scroll 取到的是 QWidget.scroll 方法。
         scroll = page.findChild(QScrollArea)
         if scroll is not None:

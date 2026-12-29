@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import platform
@@ -12,21 +13,25 @@ import sys
 import tempfile
 import threading
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
-from PySide6.QtCore import QThreadPool, Qt, QTimer, qVersion
+from PySide6.QtCore import QSignalBlocker, QThreadPool, Qt, QTimer, qVersion
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton, QScrollArea
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from dspm.auth import hash_password
+from dspm.config import save_local_config
 from dspm.desktop.api import ApiClient
 from dspm.desktop.app import MainWindow
-from dspm.desktop.theme import apply_theme
+from dspm.desktop.library import LibraryPanel
+from dspm.desktop.theme import apply_theme, asset_path
 from dspm.desktop.widgets import BlueprintCard
 from dspm.server import create_server
 
-SAMPLE_NAME = "星海蓝图测试一号"
+SAMPLE_NAME = "星海蓝图设计工坊"
 BILI_UID = "999999999999999"
 URL = "https://space.bilibili.com/" + BILI_UID
 
@@ -100,7 +105,26 @@ def check_directory(folder):
     """, DSPM_SMOKE_DIR=str(folder.resolve()))
 
 
-def exercise(window, uid, output, shell_links, checks):
+def sample_connections(store, uid):
+    """两个关注对象、一个粉丝，交换人数或名单都会让验证失败。"""
+    people = {"following": {}, "followers": {}}
+    for kind, account, name, icon, bio in (
+        ("following", "orbit", "星环制造局", "planetary-icon-80", "专注小型产线和紧凑布局。"),
+        ("following", "harbor", "流星港", "tower-icon-2-80px", "分享跨星系物流方案。"),
+        ("followers", "sail", "光帆旅行者", "rocket", "正在搭建第一座戴森球。"),
+    ):
+        peer = store.create_user(account, hash_password(secrets.token_urlsafe()), name)
+        png = asset_path(f"icons/{icon}.png").read_bytes()
+        store.update_user(peer, bio=bio, avatar="data:image/png;base64," + base64.b64encode(png).decode("ascii"))
+        if kind == "following":
+            store.follow(uid, peer, True)
+        else:
+            store.follow(peer, uid, True)
+        people[kind][name] = peer
+    return people
+
+
+def exercise(window, uid, people, output, shell_links, checks):
     dialogs = []
 
     def dismiss_error():
@@ -125,30 +149,108 @@ def exercise(window, uid, output, shell_links, checks):
                 return
         raise RuntimeError(f"Page not ready: {type(page).__name__}")
 
-    def click(widget):
-        if isinstance(widget, str):
-            items = [b for b in window.stack.currentWidget().findChildren(QPushButton)
-                     if b.isVisible() and widget in b.text()]
-            require(len(items) == 1, f"Expected one visible button: {widget}")
-            widget = items[0]
+    def reach(widget):
         parent = widget.parentWidget()
         while parent:
             if isinstance(parent, QScrollArea):
                 parent.ensureWidgetVisible(widget)
             parent = parent.parentWidget()
         QTest.qWait(40)
-        require(widget.isEnabled() and widget.visibleRegion().contains(widget.rect().center()),
-                f"Unreachable control: {widget.objectName()}")
+        center = widget.rect().center()
+        hit = window.childAt(widget.mapTo(window, center))
+        require(widget.isEnabled() and widget.visibleRegion().contains(center)
+                and (hit is widget or (hit and widget.isAncestorOf(hit))),
+                f"Unreachable control: {widget.objectName() or widget.accessibleName() or type(widget).__name__}")
+
+    def click(widget):
+        if isinstance(widget, str):
+            items = [b for b in window.stack.currentWidget().findChildren(QPushButton)
+                     if b.isVisible() and widget in b.text()]
+            require(len(items) == 1, f"Expected one visible button: {widget}")
+            widget = items[0]
+        reach(widget)
         QTest.mouseClick(widget, Qt.LeftButton)
         QTest.qWait(30)
         require(not dialogs, f"Unexpected dialog: {dialogs}")
 
     def snapshot(name):
-        # 异步加载完成后，等下一轮布局事件定位标签和分页控件。
-        QTest.qWait(120)
-        require(window.grab().save(str(output / (name + ".png"))), "Screenshot failed")
+        with ExitStack() as restore:
+            # 只在截图时替换临时目录前缀。实际点击、读写仍使用原来的隔离目录。
+            if window.current_key == "settings":
+                root = str(window.data_dir.parent)
+                for kind in (QLabel, QLineEdit):
+                    for field in window.settings_page.findChildren(kind):
+                        value = field.text()
+                        if root in value:
+                            restore.enter_context(QSignalBlocker(field))
+                            restore.callback(field.setText, value)
+                            field.setText(value.replace(root, "示例目录"))
+            # 异步加载完成后，等下一轮布局事件定位标签和分页控件。
+            QTest.qWait(120)
+            require(window.grab().save(str(output / (name + ".png"))), "Screenshot failed")
         checks.append(name)
         print("OK", name, flush=True)
+
+    def check_settings():
+        ready(window.settings_page)
+        scrolls = window.settings_page.findChildren(QScrollArea)
+        require(window.current_key == "settings" and len(scrolls) == 1, "Expected one settings scroll area")
+        scroll = scrolls[0]
+        require(scroll.horizontalScrollBar().maximum() == 0, "Settings require horizontal scrolling")
+        controls = [b for b in scroll.widget().findChildren(QPushButton) if b.isVisible()]
+        # 对写操作仅检查可达性，不在此触发目录选择、同步或迁移。
+        for text in ("我的个人主页", "立即同步订阅", "选择空文件夹并迁移", "完整备份", "从备份恢复"):
+            matches = [b for b in controls if text in b.text()]
+            require(len(matches) == 1, f"Missing or duplicate settings control: {text}")
+            reach(matches[0])
+        scroll.verticalScrollBar().setValue(0)
+        fields = [edit for edit in scroll.widget().findChildren(QLineEdit)
+                  if edit.isVisible() and edit.text() == BILI_UID]
+        require(len(fields) == 1 and fields[0].isEnabled() and not fields[0].isReadOnly(),
+                "Expected one editable Bilibili UID in settings")
+        return scroll
+
+    def check_connections(kind, object_name, screenshot):
+        expected = people[kind]
+        entry = profile.scroll.widget().findChild(QPushButton, object_name)
+        require(profile.scroll.horizontalScrollBar().maximum() == 0, "Profile requires horizontal scrolling")
+        require(entry is not None and f"{len(expected)} 人" in entry.accessibleName()
+                and any(label.text() == str(len(expected)) for label in entry.findChildren(QLabel)),
+                f"Incorrect {kind} count")
+        click(entry)
+        page = window.connections_page
+
+        def check_list():
+            ready(page)
+            require(window.current_key == "connections" and page.kind == kind, f"Wrong list: {kind}")
+            require(page.scroll.horizontalScrollBar().maximum() == 0, f"{kind} requires horizontal scrolling")
+            names = " ".join(label.text() for label in page.scroll.widget().findChildren(QLabel) if label.isVisible())
+            for group in people.values():
+                for name in group:
+                    require((name in names) == (name in expected), f"Unexpected {kind} membership: {name}")
+            links = [b for b in page.scroll.widget().findChildren(QPushButton)
+                     if b.isVisible() and b.text() == "去主页 →"]
+            require(len(links) == len(expected), f"Wrong number of {kind} links")
+            return links
+
+        links = check_list()
+        snapshot(screenshot)
+        for name, peer in expected.items():
+            target = next((link for link in links if name in link.accessibleName()), None)
+            require(target is not None, f"Missing profile link for {name}")
+            click(target)
+            ready(profile)
+            content = profile.scroll.widget()
+            require(profile.uid == peer and any(name in label.text() for label in content.findChildren(QLabel)),
+                    f"Opened wrong {kind} profile")
+            require(not any(content.findChild(QPushButton, key) for key in ("profileFollowing", "profileFollowers")),
+                    "Private list on another profile")
+            click(profile.back_button)
+            links = check_list()
+        click(page.back_button)
+        ready(profile)
+        require(profile.uid == uid and profile.active_tab == 0, f"Did not return from {kind} to my profile")
+        checks.append(f"{kind}-profile-and-back")
 
     window.announcement.stop()
     window.resize(1120, 720)
@@ -175,16 +277,26 @@ def exercise(window, uid, output, shell_links, checks):
     require(profile.uid == uid and profile.active_tab == 0, "Unexpected author")
     checks.append("detail-to-author")
     bar = profile.scroll.widget().tabBar()
+    require([bar.tabText(i) for i in range(bar.count())] == ["我的主页", "投稿管理", "举报与反馈", "我的订阅"],
+            "Unexpected profile tabs")
     QTest.mouseClick(bar, Qt.LeftButton, pos=bar.tabRect(1).center())
     ready(profile)
     require(profile.active_tab == 1, "Could not switch profile tab")
     click(window.sidebar.nav_buttons["settings"])
-    ready(window.settings_page)
+    settings = check_settings()
     snapshot("02-settings")
+    bar = settings.verticalScrollBar()
+    bar.setValue(settings.widget().findChild(LibraryPanel).y())
+    snapshot("02-settings-local")
+    bar.setValue(bar.maximum())
+    snapshot("02-settings-migration")
+    checks.append("single-settings-page")
     click("我的个人主页")
     ready(profile)
     require(profile.uid == uid and profile.active_tab == 0, "Profile did not return to overview")
     snapshot("03-profile")
+    check_connections("following", "profileFollowing", "03-following")
+    check_connections("followers", "profileFollowers", "03-followers")
     if shell_links:
         click("复制链接")
         require(QApplication.clipboard().text() == URL, "Copied URL does not match the UID")
@@ -192,8 +304,11 @@ def exercise(window, uid, output, shell_links, checks):
         click("space.bilibili.com/")
         check_browser()
         checks.append("browser-url")
-    click("去设置里编辑")
-    ready(window.settings_page)
+    # 上方的「返回设置」是正常的来源导航，只检查主页内容内的操作入口。
+    require(not any("设置" in b.text() for b in profile.scroll.widget().findChildren(QPushButton) if b.isVisible()),
+            "Settings must only open from the sidebar")
+    click(window.sidebar.nav_buttons["settings"])
+    check_settings()
     checks.append("profile-to-settings")
     if shell_links:
         click("打开数据目录")
@@ -211,6 +326,11 @@ def exercise(window, uid, output, shell_links, checks):
 
 
 def run_ui(data, args, checks):
+    # 明确指定测试目录，设置页不必查找玩家的游戏安装位置或蓝图目录。
+    game = data.parent / "game"
+    blueprints = game / "Blueprint"
+    blueprints.mkdir(parents=True)
+    save_local_config(data, {"game_dir": str(game), "manual_blueprint_dir": str(blueprints)})
     token = secrets.token_urlsafe()
     server = create_server(data, port=0, desktop_token=token, auto_sync=False)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -218,16 +338,17 @@ def run_ui(data, args, checks):
     try:
         api = ApiClient(f"http://127.0.0.1:{server.server_port}", desktop_token=token)
         uid = api.setup_admin("sample", SAMPLE_NAME, secrets.token_urlsafe())["user"]["id"]
-        api.post("/api/account/profile", {"bilibili_uid": BILI_UID})
+        api.post("/api/account/profile", {"bilibili_uid": BILI_UID, "bio": "在群星间建工厂"})
         store = server.app.store
         store.set_sponsor(uid, True)
+        people = sample_connections(store, uid)
         for index, title in enumerate(("钛合金生产线", "引力矩阵生产线", "太阳帆生产线")):
             store.insert_blueprint({"fingerprint": f"{index:064x}", "title": title,
                                     "author_id": uid, "uploader_id": uid, "author_name": SAMPLE_NAME,
                                     "price": 0, "buildings": 120 + index, "category": "生产线"})
         window = MainWindow(api, server.app, data)
         try:
-            exercise(window, uid, args.output, args.shell_links, checks)
+            exercise(window, uid, people, args.output, args.shell_links, checks)
         finally:
             window.close()
             QThreadPool.globalInstance().waitForDone(10000)

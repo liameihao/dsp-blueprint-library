@@ -99,10 +99,19 @@ class NavigationTest(unittest.TestCase):
             self.win.show_page("me")
             self.wait_ready()
             get.assert_called_once_with("/api/users/1")
+            tabs = self.win.profile_page.scroll.widget()
+            self.assertEqual([tabs.tabText(i) for i in range(tabs.count())],
+                             ["我的主页", "投稿管理", "举报与反馈", "我的订阅"])
             get.reset_mock()
-            self.win.profile_page.scroll.widget().setCurrentIndex(4)
+            tabs.setCurrentIndex(1)
             self.wait_ready()
-            get.assert_called_once_with("/api/me/subscriptions")
+            self.assertCountEqual([call.args[0].split("?")[0] for call in get.call_args_list],
+                                  ["/api/tag-views", "/api/facets", "/api/me/uploads"])
+            for tab, path in ((2, "/api/my/feedback"), (3, "/api/me/subscriptions")):
+                get.reset_mock()
+                tabs.setCurrentIndex(tab)
+                self.wait_ready()
+                get.assert_called_once_with(path)
 
     def test_switch_account_clears_cached_forms_and_search_undo(self):
         from dspm.desktop.api import ApiError
@@ -156,7 +165,7 @@ class NavigationTest(unittest.TestCase):
         self.wait_ready()
         profile = self.win.profile_page
         profile._uploads_set_filter(q="私人投稿", kind="factory")
-        self.assertEqual(profile.active_tab, 2)
+        self.assertEqual(profile.active_tab, 1)
         self.win.set_user({"id": 2, "username": "other", "level": 5})
         self.win.show_page("me")
         self.wait_ready()
@@ -185,7 +194,7 @@ class NavigationTest(unittest.TestCase):
         self.win.show_page("me")
         self.wait_ready()
         profile = self.win.profile_page
-        profile.scroll.widget().setCurrentIndex(2)
+        profile.scroll.widget().setCurrentIndex(1)
         profile._uploads_set_filter(q="物流", kind="factory", sort="new")
         self.wait_ready()
         self.open_scrolled_card(profile.scroll.widget().currentWidget())

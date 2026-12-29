@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -13,10 +14,10 @@ from tests.test_navigation_ui import NavigationApi
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QObject, QPoint, Qt, QTimer, QUrl, Slot
+    from PySide6.QtCore import QObject, QPoint, Qt, QThreadPool, QTimer, QUrl, Slot
     from PySide6.QtGui import QDesktopServices
     from PySide6.QtTest import QTest
-    from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton, QScrollArea
+    from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea
 except ImportError:
     QApplication = None
 
@@ -24,6 +25,8 @@ except ImportError:
 class LinkApi(NavigationApi):
     uid = "123456789012345"
     subscribed = True
+    following = (2, 3)
+    followers = (4,)
 
     def blueprint(self, bid):
         return dict(super().blueprint(bid), latest_version_id=8 if bid == 7 else None)
@@ -34,11 +37,13 @@ class LinkApi(NavigationApi):
                     "bilibili_uid": self.uid if i == 1 else str(70000 + i)}
 
         if path.endswith("/following"):
-            return {"users": [user(2), user(3)]}
+            return {"users": [user(i) for i in self.following]}
         if path.endswith("/followers"):
-            return {"users": [user(4)]}
+            return {"users": [user(i) for i in self.followers]}
         if path.startswith("/api/users/"):
-            return {"user": user(int(path.split("/")[-1])), "blueprints": [self.blueprint(7)]}
+            uid = int(path.split("/")[-1])
+            return {"user": user(uid), "blueprints": [self.blueprint(7)], "is_following": uid in self.following,
+                    "stats": {"following": len(self.following), "followers": len(self.followers)}}
         if path.startswith("/api/sponsors?"):
             return {"sponsors": [user(3), user(2)]}
         case = {"id": 11, "blueprint_id": 7, "blueprint_title": "物流枢纽 7",
@@ -127,8 +132,9 @@ class LinkNavigationTest(unittest.TestCase):
         QTest.mouseClick(hit, Qt.LeftButton, pos=hit.mapFrom(top, point))
         self.wait()
 
-    def tab(self, index):
+    def tab(self, name):
         bar = self.win.profile_page.scroll.widget().tabBar()
+        index = [bar.tabText(i) for i in range(bar.count())].index(name)
         QTest.mouseClick(bar, Qt.LeftButton, pos=bar.tabRect(index).center())
         self.wait()
         self.assertEqual(bar.currentIndex(), index)
@@ -148,17 +154,27 @@ class LinkNavigationTest(unittest.TestCase):
         self.assertIn(f"物流枢纽 {bid}", [w.text() for w in page.findChildren(QLabel) if w.isVisible()])
 
     def test_settings_opens_overview_even_from_another_profile_tab(self):
+        self.win.set_user(dict(self.win.user, display_name="测试用户 1", bilibili_uid=self.win.api.uid))
         self.click("个人主页")
-        self.tab(5)
-        self.click("打开设置（蓝图库备份与恢复）")
+        self.tab("我的订阅")
+        self.click(self.win.sidebar.nav_buttons["settings"])
         self.assertIs(self.win.stack.currentWidget(), self.win.settings_page)
         self.click("我的个人主页 →")
         self.check_profile(1)
         self.click(self.win.profile_page.back_button)
         self.assertIs(self.win.stack.currentWidget(), self.win.settings_page)
         self.click("我的个人主页 →")
-        self.click("去设置里编辑资料 / B站 UID")
+        self.check_profile(1)
+        overview = self.win.profile_page.scroll.widget()
+        self.assertFalse(any("设置" in b.text() for b in overview.findChildren(QPushButton)
+                             if b.isVisible()))
+        self.click(self.win.sidebar.nav_buttons["settings"])
         self.assertIs(self.win.stack.currentWidget(), self.win.settings_page)
+        fields = {edit.text(): edit for edit in self.win.settings_page.findChildren(QLineEdit)
+                  if edit.isVisible() and not edit.isReadOnly()}
+        for value in ("测试用户 1", self.win.api.uid):
+            self.assertIn(value, fields)
+            self.click(fields[value])
         self.click("打开数据目录")
         url, = self.urls
         self.assertTrue(url.isLocalFile())
@@ -183,28 +199,132 @@ class LinkNavigationTest(unittest.TestCase):
         from dspm.desktop.widgets import BlueprintCard
 
         self.click("个人主页")
-        for tab, bid in ((2, 1), (4, 9)):
+        for tab, bid in (("投稿管理", 1), ("我的订阅", 9)):
             self.tab(tab)
             page = self.win.profile_page.scroll.widget().currentWidget()
             self.click(page.findChild(BlueprintCard))
             self.check_detail(bid)
             self.click(self.win.detail_page.back_button)
-            self.assertEqual(self.win.profile_page.scroll.widget().currentIndex(), tab)
+            tabs = self.win.profile_page.scroll.widget()
+            self.assertEqual(tabs.tabText(tabs.currentIndex()), tab)
         self.win.api.subscribed = False
-        self.tab(0)
-        self.tab(4)
+        self.tab("我的主页")
+        self.tab("我的订阅")
         self.click("去蓝图广场")
         self.assertIs(self.win.stack.currentWidget(), self.win.catalog_page)
         self.assertTrue(self.win.catalog_page.scroll.widget().findChildren(BlueprintCard))
 
-    def test_following_followers_and_sponsors_target_each_user(self):
+    def test_following_and_followers_open_separately_and_restore_scroll(self):
+        self.win.api.following = (2, *range(5, 20), 3)
         self.click("个人主页")
-        self.tab(1)
-        for index, uid in enumerate((2, 3, 4)):
-            self.click("去主页 →", index)
-            self.check_profile(uid)
-            self.click(self.win.profile_page.back_button)
-            self.assertEqual(self.win.profile_page.scroll.widget().currentIndex(), 1)
+        profile = self.win.profile_page
+        page = self.win.connections_page
+        for kind, entry, users in (("following", "profileFollowing", self.win.api.following),
+                                   ("followers", "profileFollowers", self.win.api.followers)):
+            button = profile.findChild(QPushButton, entry)
+            self.assertIsNotNone(button)
+            self.assertIn(f"{len(users)} 人", button.accessibleName())
+            with patch.object(self.win.api, "get", wraps=self.win.api.get) as get:
+                self.click(button)
+                get.assert_called_once_with(f"/api/users/1/{kind}")
+            self.assertIs(self.win.stack.currentWidget(), page)
+            self.assertEqual((self.win.current_key, page.kind), ("connections", kind))
+            links = [b for b in page.scroll.widget().findChildren(QPushButton) if b.text() == "去主页 →"]
+            self.assertEqual(len(links), len(users))
+            for index in ([0, len(users) - 1] if kind == "following" else [0]):
+                bar = page.scroll.verticalScrollBar()
+                if index:
+                    self.assertGreater(bar.maximum(), 0)
+                    bar.setValue(bar.maximum())
+                offset = bar.value()
+                self.click("去主页 →", index)
+                self.check_profile(users[index])
+                for private in ("profileFollowing", "profileFollowers"):
+                    self.assertIsNone(profile.scroll.widget().findChild(QPushButton, private))
+                self.win.open_connections(kind)
+                self.assertIs(self.win.stack.currentWidget(), profile)
+                self.click(profile.back_button)
+                self.assertEqual((self.win.current_key, page.kind), ("connections", kind))
+                self.assertEqual(page.count.text(), f"{len(users)} 人")
+                self.assertEqual(page.scroll.verticalScrollBar().value(), offset)
+            self.click(page.back_button)
+            self.check_profile(1)
+
+    def test_unfollow_refreshes_list_and_profile_count_on_return(self):
+        def unfollow(_path, _body):
+            self.win.api.following = (3,)
+
+        self.click("个人主页")
+        profile = self.win.profile_page
+        self.click(profile.findChild(QPushButton, "profileFollowing"))
+        self.click("去主页 →")
+        self.check_profile(2)
+        with patch.object(self.win.api, "post", create=True, side_effect=unfollow) as post:
+            self.click("已关注")
+            post.assert_called_once_with("/api/users/2/follow", {"on": False})
+        self.click(profile.back_button)
+        page = self.win.connections_page
+        self.assertEqual(page.count.text(), "1 人")
+        self.click("去主页 →")
+        self.check_profile(3)
+        self.click(profile.back_button)
+        self.click(page.back_button)
+        self.assertIn("1 人", profile.findChild(QPushButton, "profileFollowing").accessibleName())
+
+    def test_late_connections_response_is_ignored_after_account_switch(self):
+        self.click("个人主页")
+        entered, resume = Event(), Event()
+        api_get = self.win.api.get
+
+        def delayed(path):
+            entered.set()
+            resume.wait(5)
+            return api_get(path)
+
+        with patch.object(self.win.api, "get", side_effect=delayed):
+            self.win.open_connections("followers")
+            try:
+                self.assertTrue(entered.wait(3))
+                self.win.set_user({"id": 5, "username": "other", "level": 5})
+            finally:
+                resume.set()
+            self.assertTrue(QThreadPool.globalInstance().waitForDone(3000))
+        self.app.processEvents()
+        page = self.win.connections_page
+        self.assertEqual(page.count.text(), "")
+        self.assertFalse(page.scroll.widget().findChildren(QPushButton))
+
+    def test_connections_retry_only_current_list_and_show_empty_state(self):
+        from dspm.desktop.api import ApiError
+
+        self.click("个人主页")
+        page = self.win.connections_page
+        with patch.object(self.win.api, "get", side_effect=[ApiError("暂时不可用"), {"users": []}]) as get:
+            self.win.open_connections("followers")
+            self.wait()
+            self.assertIn("暂时不可用", [w.text() for w in page.scroll.widget().findChildren(QLabel)])
+            self.click("重新加载", root=page)
+            self.assertEqual([call.args[0] for call in get.call_args_list], ["/api/users/1/followers"] * 2)
+        self.assertEqual(page.count.text(), "0 人")
+        self.assertTrue(any("还没有人关注" in w.text() for w in page.scroll.widget().findChildren(QLabel)))
+        self.assertFalse(page.scroll.widget().findChildren(QPushButton))
+
+    def test_connections_clear_on_account_change(self):
+        self.click("个人主页")
+        self.win.open_connections("following")
+        self.wait()
+        page = self.win.connections_page
+        self.assertTrue(any(b.text() == "去主页 →" for b in page.findChildren(QPushButton)))
+        self.win.set_user({"id": 5, "username": "other", "level": 5})
+        self.wait()
+        self.assertFalse(any(b.text() == "去主页 →" for b in page.findChildren(QPushButton)))
+        self.assertEqual((page.kind, page.count.text()), ("", ""))
+        self.click("个人主页")
+        self.check_profile(5)
+        self.click(self.win.profile_page.back_button)
+        self.assertIs(self.win.stack.currentWidget(), self.win.catalog_page)
+
+    def test_sponsors_target_each_user(self):
         self.click("积分商城")
         errors = []
         timer = QTimer()
@@ -240,7 +360,7 @@ class LinkNavigationTest(unittest.TestCase):
 
     def test_feedback_and_arbitration_open_original_and_new_versions(self):
         self.click("个人主页")
-        self.tab(3)
+        self.tab("举报与反馈")
         for text, index, bid in (("《物流枢纽 7》", 0, 7), ("查看新版本", 0, 8),
                                  ("《物流枢纽 9》", 0, 9), ("查看新版本", 1, 10)):
             self.click(text, index)

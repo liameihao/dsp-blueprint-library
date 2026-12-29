@@ -6,7 +6,7 @@ on:
     types: [checks_requested]
   workflow_dispatch:
   push:
-    branches: [fix/desktop-review-12]
+    branches: [fix/desktop-review-12, feat/profile-settings]
 
 permissions:
   contents: read
