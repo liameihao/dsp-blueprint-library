@@ -97,6 +97,8 @@ python -m dspm.cli desktop        # 或 python run_desktop.py
 python -m unittest discover -s tests -p "test_*.py"
 ```
 
+跨平台测试、Windows 测试包和合并检查见[桌面版持续集成](docs/ci.md)。
+
 ## 截图
 
 界面截图在 `docs/screenshots/`。
