@@ -7,7 +7,7 @@
 | GitHub 托管环境 | Python | PySide6 Essentials | 检查 |
 | --- | --- | --- | --- |
 | Ubuntu 24.04 | 3.10 | 6.5.3 | 最低 Python 版本和旧版 Qt |
-| macOS 15 | 3.12 | 6.10.2 | Apple Silicon 和新版 Qt |
+| macOS 26 | 3.12 | 6.10.2 | Apple Silicon 和新版 Qt |
 | Windows Server 2025 x64 | 3.11 | 6.10.2 | 新版 Qt、PyInstaller 6.19.0、原生窗口及系统链接 |
 
 三个环境都会编译 Python 源码、创建离屏 Qt 应用、运行全量测试，再将 `QT_SCALE_FACTOR` 设为 `1.5` 重跑 `test_*_ui.py`。先验证 Qt 能启动，防止缺少依赖时整组界面测试被跳过。[Qt 6.5.3 的 Python 包](https://pypi.org/project/PySide6-Essentials/6.5.3/) 要求 Python 低于 3.12。

@@ -12,7 +12,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
     from PySide6.QtCore import Qt
-    from PySide6.QtWidgets import QApplication, QMessageBox, QPushButton
+    from PySide6.QtWidgets import QApplication, QLabel, QMessageBox, QPushButton
 except ImportError:
     QApplication = None
 
@@ -96,6 +96,21 @@ class PersonalUiTest(unittest.TestCase):
         self.perform(self.buttons("取消收藏")[0].click)
         self.assertEqual(self.ids("favorites"), [])
         self.assertFalse(self.buttons("查看"))
+
+    def test_empty_favorite_hint_fits_and_respects_pause(self):
+        self.perform(self.win.show_page, "personal")
+        for enabled in (True, False):
+            if not enabled:
+                self.perform(self.page.allow_favorites.click)
+            with self.subTest(enabled=enabled):
+                self.assertEqual(self.page.allow_favorites.isChecked(), enabled)
+                message = self.page.scroll.widget().findChild(QLabel)
+                self.assertTrue(message.isVisible())
+                self.assertEqual("点「收藏」" in message.text(), enabled)
+                self.assertGreaterEqual(message.contentsRect().width(),
+                                        message.fontMetrics().horizontalAdvance(message.text()))
+                self.assertGreaterEqual(message.contentsRect().height(), message.fontMetrics().height())
+                self.assertEqual(self.page.scroll.horizontalScrollBar().maximum(), 0)
 
     def test_favorite_switch_pauses_additions_only(self):
         self.perform(self.win.open_detail, self.a)
