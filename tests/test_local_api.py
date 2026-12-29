@@ -12,7 +12,6 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from tests.test_api import Client  # noqa: E402
-from dspm import auth  # noqa: E402
 from dspm.config import load_local_config, save_local_config  # noqa: E402
 from dspm.server import create_server  # noqa: E402
 from dspm.store import Store  # noqa: E402
@@ -126,7 +125,7 @@ class LocalApiTest(unittest.TestCase):
         self.assertEqual(load_local_config(self.data)["manual_blueprint_dir"], str(manual))
         s, st = u.call("GET", "/api/local/status")
         self.assertEqual(st["location"]["source"], "manual")
-        self.assertEqual(Path(st["location"]["blueprint_dir"]), manual.resolve())
+        self.assertTrue(Path(st["location"]["blueprint_dir"]).samefile(manual))
 
     def test_local_endpoints_need_login_for_sync(self):
         self._start()

@@ -42,7 +42,7 @@ class PathsTest(unittest.TestCase):
             (game / "Configs").mkdir(parents=True)
             loc = paths.resolve_blueprint_dir(game, documents_root=base / "docs")
             self.assertEqual(loc.source, "default")
-            self.assertEqual(Path(loc.blueprint_dir),
+            self.assertEqual(Path(loc.blueprint_dir).resolve(),
                              (base / "docs" / "Dyson Sphere Program" / "Blueprint").resolve())
             self.assertFalse(loc.exists)
 
