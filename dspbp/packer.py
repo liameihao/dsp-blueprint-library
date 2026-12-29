@@ -12,13 +12,17 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import sys
 import time
+from pathlib import Path
 
-sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+if not __package__:
+    sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from dspbp.scanner import scan  # noqa: E402
+from dspbp.codec import read_blueprint_bytes
+from dspbp.scanner import scan
+from dspm.originals import ensure_original, validate_original
+from dspm.paths import replace_file
 
 SCHEMA = 1
 
@@ -53,18 +57,17 @@ def build_manifest(entries, library_version: int, author_map: dict[str, str] | N
 def pack(root: str, out_dir: str, library_version: int, author_map: dict[str, str] | None = None) -> dict:
     entries = [e for e in scan(root, need_hash=False) if e.fingerprint]
     manifest = build_manifest(entries, library_version, author_map)
-    bp_dir = os.path.join(out_dir, "blueprints")
-    os.makedirs(bp_dir, exist_ok=True)
+    bp_dir = Path(out_dir) / "blueprints"
+    bp_dir.mkdir(parents=True, exist_ok=True)
     copied = 0
     for item in manifest["items"]:
-        src = item["source_path"]
-        dst = os.path.join(bp_dir, f"{item['id']}.txt")
-        if not os.path.exists(dst):
-            shutil.copy2(src, dst)
+        # 校验实际要发布的字节，避免扫描后原件变化，或沿用同名的残缺文件。
+        payload = read_blueprint_bytes(item.pop("source_path"))
+        validate_original(f"{item['id']}.txt", payload, "factory", item["size"])
+        if ensure_original(bp_dir, item["id"], "factory", payload):
             copied += 1
-        item.pop("source_path", None)
-    with open(os.path.join(out_dir, "manifest.json"), "w", encoding="utf-8") as f:
-        json.dump(manifest, f, ensure_ascii=False, indent=1)
+    content = json.dumps(manifest, ensure_ascii=False, indent=1).encode("utf-8")
+    replace_file(Path(out_dir) / "manifest.json", content)
     print(f"打包 {manifest['count']} 张，新拷贝 {copied} 个 -> {out_dir}")
     return manifest
 
@@ -73,8 +76,12 @@ def main(argv: list[str]) -> int:
     base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     src = argv[1] if len(argv) > 1 else r"H:\DSP BP\Dyson Sphere Program\Blueprint"
     out = argv[2] if len(argv) > 2 else os.path.join(base, "out", "library")
-    ver = int(argv[3]) if len(argv) > 3 else 1
-    pack(src, out, ver)
+    try:
+        ver = int(argv[3]) if len(argv) > 3 else 1
+        pack(src, out, ver)
+    except (OSError, ValueError) as exc:
+        print(f"打包失败：{exc}", file=sys.stderr)
+        return 1
     return 0
 
 

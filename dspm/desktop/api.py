@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import http.client
 import http.cookiejar
 import json
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -18,32 +20,57 @@ class ApiError(Exception):
         self.data = data or {}
 
 
+class _LocalOnly(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        # 内置 API 没有重定向，禁止把本机请求转交到其他服务。
+        return None
+
+
 class ApiClient:
-    def __init__(self, base_url: str, cookie_path: str | None = None):
+    def __init__(self, base_url: str, cookie_path: str | None = None, *, desktop_token: str = ""):
         self.base = base_url.rstrip("/")
         self.cookie_path = cookie_path
+        self._desktop_token = desktop_token
+        self.session_warning = ''
         self.jar = http.cookiejar.LWPCookieJar(cookie_path) if cookie_path else http.cookiejar.CookieJar()
         if cookie_path:
             try:
-                self.jar.load(ignore_discard=True, ignore_expires=True)
+                self.jar.load(ignore_discard=True)
             except Exception:
                 pass
-        self.opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(self.jar))
+        handlers = [urllib.request.HTTPCookieProcessor(self.jar)]
+        if desktop_token:
+            handlers.extend([urllib.request.ProxyHandler({}), _LocalOnly()])
+        self.opener = urllib.request.build_opener(*handlers)
+
+    def _open(self, request, timeout):
+        if self._desktop_token:
+            request.add_unredirected_header("X-DSPM-Desktop", self._desktop_token)
+        return self.opener.open(request, timeout=timeout)
 
     def save_cookies(self) -> None:
-        if self.cookie_path:
-            try:
-                self.jar.save(ignore_discard=True, ignore_expires=True)
-            except Exception:
-                pass
+        self.session_warning = ""
+        if not self.cookie_path:
+            return
+        path = Path(self.cookie_path)
+        try:
+            with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+                saved = Path(tmp) / "cookies"
+                self.jar.save(str(saved), ignore_discard=True)
+                saved.replace(path)
+        except OSError:
+            self.forget_saved_cookies()
+            if not self.session_warning:
+                self.session_warning = "登录状态无法保存，下次启动请重新登录。"
 
     def forget_saved_cookies(self) -> None:
-        """这次登录不记住：删掉磁盘上的 cookie（当前会话内存里的还在）。"""
+        """只清除存盘的凭据，本次登录的内存会话仍可使用。"""
+        self.session_warning = ""
         if self.cookie_path:
             try:
                 Path(self.cookie_path).unlink(missing_ok=True)
             except OSError:
-                pass
+                self.session_warning = "本机登录文件未能清除。请检查数据目录权限后重试。"
 
     def request(self, method: str, path: str, body=None, *, timeout: float = 120.0):
         data = None
@@ -53,20 +80,27 @@ class ApiClient:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(self.base + path, data=data, headers=headers, method=method)
         try:
-            with self.opener.open(req, timeout=timeout) as r:
+            with self._open(req, timeout=timeout) as r:
                 raw = r.read()
-                ctype = r.headers.get("content-type", "")
+                ctype = r.headers.get("Content-Type", "").lower()
         except urllib.error.HTTPError as e:
             raw = e.read()
             try:
                 j = json.loads(raw.decode("utf-8"))
+                if not isinstance(j, dict):
+                    j = {}
             except Exception:
                 j = {"error": raw.decode("utf-8", "replace")[:500]}
             raise ApiError(j.get("error") or f"出错了（{e.code}）", e.code, j) from None
         except urllib.error.URLError as e:
             raise ApiError(f"连不上本地服务：{e.reason}") from None
+        except (OSError, http.client.HTTPException) as exc:
+            raise ApiError(f"本地服务连接中断：{exc}") from exc
         if "application/json" in ctype:
-            return json.loads(raw.decode("utf-8")) if raw else None
+            try:
+                return json.loads(raw.decode("utf-8"))
+            except (ValueError, RecursionError) as exc:
+                raise ApiError("本地服务返回的数据不完整，请刷新后重试。") from exc
         return raw.decode("utf-8", "replace")
 
     def get(self, path: str, **kw):
@@ -81,7 +115,7 @@ class ApiClient:
     def get_raw(self, path: str) -> bytes:
         req = urllib.request.Request(self.base + path, method="GET")
         try:
-            with self.opener.open(req, timeout=120) as r:
+            with self._open(req, timeout=120) as r:
                 return r.read()
         except urllib.error.HTTPError as e:
             try:
@@ -93,15 +127,20 @@ class ApiClient:
                 raise ApiError(f"下载失败（{e.code}）", e.code) from None
         except urllib.error.URLError as e:
             raise ApiError(f"连不上本地服务：{e.reason}") from None
+        except (OSError, http.client.HTTPException) as exc:
+            raise ApiError(f"本地服务连接中断：{exc}") from exc
 
     # ----- 几个常用的小封装（其余直接 request） -----
 
     def me(self) -> dict:
         return self.get("/api/me")
 
-    def login(self, username: str, password: str) -> dict:
+    def login(self, username: str, password: str, *, remember: bool = True) -> dict:
         r = self.post("/api/login", {"username": username, "password": password})
-        self.save_cookies()
+        if remember:
+            self.save_cookies()
+        else:
+            self.forget_saved_cookies()
         return r
 
     def register(self, username: str, display_name: str, password: str) -> dict:
@@ -118,10 +157,15 @@ class ApiClient:
 
     def logout(self) -> None:
         try:
-            self.post("/api/logout", {})
+            result = self.post("/api/logout", {})
+            offline = not isinstance(result, dict) or result.get("ok") is not True
         except ApiError:
-            pass
-        self.save_cookies()
+            offline = True
+        finally:
+            self.jar.clear()
+            self.forget_saved_cookies()
+        if offline:
+            self.session_warning = "已退出本次登录，未能确认服务端会话失效。" + self.session_warning
 
     def blueprint(self, bp_id: int) -> dict:
         return self.get(f"/api/blueprints/{bp_id}")["blueprint"]

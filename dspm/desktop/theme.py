@@ -40,14 +40,23 @@ def apply_theme(app) -> None:
     pal.setColor(QPalette.ButtonText, QColor("#dbe7f7"))
     pal.setColor(QPalette.Highlight, QColor("#1d5f89"))
     pal.setColor(QPalette.HighlightedText, QColor("#ffffff"))
-    pal.setColor(QPalette.PlaceholderText, QColor("#5c737f"))
+    pal.setColor(QPalette.PlaceholderText, QColor("#809ca6"))
     pal.setColor(QPalette.ToolTipBase, QColor("#112c36"))
     pal.setColor(QPalette.ToolTipText, QColor(C_TEXT))
     app.setPalette(pal)
-    app.setFont(QFont("Microsoft YaHei UI", 10))
+    if sys.platform == "win32":
+        app.setFont(QFont("Microsoft YaHei UI", 10))
+    elif sys.platform == "darwin":
+        app.setFont(QFont("PingFang SC", 10))
     try:
         bg = asset_path("brand/galaxy-bg.png")
         extra = QSS
+        arrow = asset_path("icons/chevron-down.svg")
+        if arrow.is_file():
+            extra += """
+            QComboBox::drop-down { border: none; width: 26px; background: transparent; }
+            QComboBox::down-arrow { image: url("%s"); width: 10px; height: 7px; }
+            """ % arrow.as_posix()
         if bg.is_file():
             extra += "\nQFrame#sidebar { border-image: url(" + bg.as_posix() + ") 0 0 0 0 stretch stretch; }\n"
         app.setStyleSheet(extra)
@@ -61,6 +70,7 @@ QWidget { color: #e8f2ee; font-size: 13px; }
 QMainWindow, QDialog { background: #06141b; }
 QWidget#root { background: #06141b; }
 QFrame#sidebar { background: #071820; border-right: 1px solid #18323d; }
+QLabel[role="navGroup"] { color: #87a7b7; font-size: 11px; padding: 0 10px 3px; }
 QLabel[role="h1"] { font-size: 26px; font-weight: 700; }
 QLabel[role="h2"] { font-size: 18px; font-weight: 600; }
 QLabel[role="h3"] { font-size: 14px; font-weight: 600; }
@@ -133,14 +143,14 @@ QPushButton[variant="link"]:hover { color: #adefdf; }
 QPushButton[variant="danger"] { background: transparent; border: 1px solid rgba(255,123,123,.4); color: #ff9b9b; }
 QPushButton[variant="danger"]:hover { background: rgba(255,123,123,.1); }
 QPushButton[nav="true"] {
-    text-align: left; padding: 9px 14px; border: 0; border-radius: 10px;
-    background: transparent; color: #88a4ad; font-size: 14px;
+    text-align: left; padding: 10px 14px; border: 1px solid transparent; border-radius: 9px;
+    background: transparent; color: #b1c7cf; font-size: 14px;
 }
 QPushButton[nav="true"]:hover { background: #152d36; color: #e8f2ee; }
-QPushButton[nav="true"][active="true"] { background: rgba(79,214,255,.13); color: #74d8c7; }
+QPushButton[nav="true"][active="true"] { background: #12373e; border-color: #22525b; color: #8fefda; font-weight: 600; }
 QPushButton[filter="true"] {
-    border-radius: 15px; padding: 4px 13px; font-size: 12px;
-    background: #0a1d26; color: #88a4ad; border: 1px solid #1c3642;
+    border-radius: 8px; padding: 5px 8px; font-size: 12px;
+    background: #0b1e27; color: #adbec7; border: 1px solid #1c3642;
 }
 QPushButton[filter="true"]:hover { color: #e8f2ee; }
 QPushButton[filter="true"][active="true"] { color: #9fe3d8; border-color: rgba(116,216,199,.42); background: rgba(116,216,199,.08); }
@@ -152,12 +162,20 @@ QPushButton[star="true"][on="true"] { color: #e7b36a; }
 QPushButton[sweat="true"] { border: 0; background: transparent; padding: 0; }
 QPushButton[sweat="true"]:hover { background: rgba(79,214,255,.08); border-radius: 18px; }
 
-QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox {
+QLineEdit#catalogSearch { min-height: 22px; padding: 7px 14px; background: #0a202a; border-color: #28434d; }
+QLineEdit#catalogSearch:focus { border-color: #67caba; }
+QFrame#kindSwitch { background: #0d232d; border: 1px solid #1d3944; border-radius: 10px; }
+QFrame#kindSwitch QPushButton {
+    background: transparent; border: none; color: #acc3cc; padding: 5px 13px; border-radius: 7px;
+}
+QFrame#kindSwitch QPushButton:hover { background: #18363e; color: #e8f2ee; }
+QFrame#kindSwitch QPushButton:checked { color: #9cecdf; background: #1a494c; font-weight: 600; }
+QLineEdit, QPlainTextEdit, QTextEdit, QComboBox, QSpinBox, QDoubleSpinBox {
     background: #081a23; border: 1px solid #1c3642; border-radius: 9px;
     padding: 7px 10px; selection-background-color: #1b454a; color: #e8f2ee;
 }
-QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus { border-color: #3c8d8e; }
-QComboBox::drop-down { border: 0; width: 22px; }
+QLineEdit:focus, QPlainTextEdit:focus, QTextEdit:focus, QComboBox:focus, QSpinBox:focus, QDoubleSpinBox:focus { border-color: #3c8d8e; }
+QComboBox { padding-right: 22px; }
 QComboBox QAbstractItemView { background: #0b1f28; border: 1px solid #25434c; selection-background-color: #1b3d47; }
 QPlainTextEdit { padding: 8px; }
 
@@ -195,6 +213,9 @@ QMenu::item { padding: 6px 20px; }
 QMenu::item:selected { background: #1a3550; }
 QToolTip { background: #112c36; color: #e8f2ee; border: 1px solid #2a4366; padding: 4px; }
 QMessageBox { background: #0a1d26; }
+QProgressBar { background: #112c36; border: 1px solid #25434c; border-radius: 7px;
+               text-align: center; min-height: 20px; color: #e8f2ee; }
+QProgressBar::chunk { background: #21726e; border-radius: 6px; }
 QStatusBar { color: #88a4ad; background: #071820; border-top: 1px solid #18323d; }
 """
 

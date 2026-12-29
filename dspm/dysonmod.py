@@ -17,6 +17,8 @@ import sys
 import time
 from pathlib import Path
 
+from .paths import replace_file
+
 PLUGIN_DIR_NAME = "DSPMDysonApply"
 PLUGIN_DLL_NAME = "DSPMDysonApply.dll"
 REQUEST_NAME = "request.json"
@@ -108,9 +110,7 @@ def install_plugin(game_dir: str | os.PathLike) -> list[Path]:
     targets: list[Path] = []
     for f in plugin_files(game_dir):
         f.parent.mkdir(parents=True, exist_ok=True)
-        tmp = f.with_name(f.name + ".tmp")
-        tmp.write_bytes(data)
-        os.replace(tmp, f)
+        replace_file(f, data)
         targets.append(f)
     return targets
 
@@ -164,16 +164,14 @@ def write_apply_request(code: str, name: str = "") -> str:
     d = apply_dir()
     d.mkdir(parents=True, exist_ok=True)
     ts = str(time.time_ns())
-    p = d / REQUEST_NAME
-    tmp = p.with_name(p.name + ".tmp")
-    tmp.write_text(json.dumps({"code": code, "ts": ts, "name": name}, ensure_ascii=False),
-                   encoding="utf-8")
-    os.replace(tmp, p)
+    request = json.dumps({"code": code, "ts": ts, "name": name}, ensure_ascii=False)
+    replace_file(d / REQUEST_NAME, request.encode("utf-8"))
     return ts
 
 
 def read_apply_status() -> dict | None:
     try:
-        return json.loads(status_path().read_text(encoding="utf-8"))
+        status = json.loads(status_path().read_text(encoding="utf-8"))
+        return status if isinstance(status, dict) else None
     except Exception:
         return None

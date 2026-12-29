@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.parse
 import urllib.request
 
 from . import __version__
@@ -39,18 +40,52 @@ def _vt(v: str) -> tuple:
     return (major, minor, patch, 1 if not pre else 0, int(m.group(5) or 0))
 
 
+_MAX_FEED_BYTES = 1024 * 1024
+
+
+def _validate_url(value: str) -> None:
+    # 仅接受网络地址，不允许读取本机文件。保留本机开发用的 HTTP 更新源。
+    url = urllib.parse.urlsplit(value)
+    local = url.hostname in ("127.0.0.1", "::1", "localhost")
+    if (not url.hostname or url.username is not None or "\\" in value
+            or any(ord(ch) <= 32 for ch in value)
+            or not (url.scheme == "https" or (local and url.scheme == "http"))):
+        raise ValueError("请使用 HTTPS 更新地址。")
+
+
+class _FeedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _validate_url(newurl)
+        if req.type == "https" and not newurl.startswith("https:"):
+            raise ValueError("更新地址不能从 HTTPS 切换到 HTTP。")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def check_for_update(store) -> dict:
     url = (store.get_setting("update_feed_url")
            or os.environ.get("DSPM_UPDATE_URL") or "").strip()
     if not url:
         return {"configured": False, "current": __version__,
                 "update_available": False}
+    _validate_url(url)
     req = urllib.request.Request(url, headers={"User-Agent": "DSPMDesktop/" + __version__})
-    with urllib.request.urlopen(req, timeout=4) as r:
-        data = json.loads(r.read().decode("utf-8-sig"))
+    with urllib.request.build_opener(_FeedRedirect()).open(req, timeout=4) as response:
+        raw = response.read(_MAX_FEED_BYTES + 1)
+    if len(raw) > _MAX_FEED_BYTES:
+        raise ValueError("更新公告过大。")
+    data = json.loads(raw.decode("utf-8-sig"))
+    if not isinstance(data, dict):
+        raise ValueError("更新公告格式不正确。")
     latest = str(data.get("version") or "")
+    download = str(data.get("download_url") or data.get("url") or "")
+    if download:
+        _validate_url(download)
+    notes = data.get("notes") or []
+    if isinstance(notes, str):
+        notes = notes.splitlines()
+    if not isinstance(notes, list) or not all(isinstance(note, str) for note in notes):
+        raise ValueError("更新说明格式不正确。")
     avail = bool(latest) and _vt(latest) > _vt(__version__)
     return {"configured": True, "current": __version__, "latest": latest,
             "update_available": avail,
-            "download_url": str(data.get("download_url") or data.get("url") or ""),
-            "notes": data.get("notes") or []}
+            "download_url": download, "notes": notes}

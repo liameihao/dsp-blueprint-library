@@ -3,24 +3,26 @@
 from __future__ import annotations
 
 import base64
-import time
 from datetime import datetime
 from html import escape as _html_escape
 
 from PySide6.QtCore import QByteArray, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QIcon, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import (
+    QBrush, QColor, QIcon, QImage, QLinearGradient, QPainter, QPainterPath, QPen, QPixmap,
+)
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QLabel,
     QLayout,
     QPushButton,
+    QScrollArea,
+    QWidget,
     QSizePolicy,
     QVBoxLayout,
-    QWidget,
 )
 
-from ..kinds import kind_label
+from ..kinds import kind_label, valid_kind
 from .theme import asset_path
 
 
@@ -30,12 +32,21 @@ def polish(w):
     return w
 
 
-def lbl(text: str = "", role: str | None = None, *, wrap: bool = False) -> QLabel:
-    w = QLabel(text)
+def lbl(text: str = "", role: str | None = None, *, wrap: bool = False, rich: bool = False) -> QLabel:
+    w = QLabel()
+    w.setTextFormat(Qt.RichText if rich else Qt.PlainText)
+    w.setText(text)
     if role:
         w.setProperty("role", role)
     w.setWordWrap(wrap)
     return w
+
+
+def literal_text(text: str) -> str:
+    """工具提示和静态消息框会自动识别富文本，保留输入中的尖括号与换行。"""
+    if "<" not in text:
+        return text
+    return "<qt>" + _html_escape(text).replace("\n", "<br>") + "</qt>"
 
 
 def sponsor_name_html(name: str, active: bool) -> str:
@@ -101,9 +112,14 @@ def fmt_bytes(n) -> str:
     return f"{n / 1024 / 1024:.2f} MB"
 
 
-def _truncate(s: str, n: int = 30) -> str:
-    s = str(s or "")
-    return s if len(s) <= n else s[: n - 1] + "…"
+def set_scroll_content(scroll: QScrollArea, content: QWidget) -> None:
+    # 筛选会在输入框或下拉框的信号中触发。等事件处理完再释放旧控件，
+    # 防止 setWidget 立即销毁仍在执行 clear() 等操作的信号发送者。
+    previous = scroll.takeWidget()
+    if previous is not None:
+        previous.hide()
+        previous.deleteLater()
+    scroll.setWidget(content)
 
 
 def clear_layout(layout: QLayout) -> None:
@@ -152,12 +168,11 @@ def make_sweat_bean_pixmap(size: int = 30, filled: bool = False) -> QPixmap:
 
 def make_emoji_pixmap(text: str, size: int = 18) -> QPixmap:
     """给标签页 / 商城用的 小图标（用系统 emoji 字体画）。"""
-    from PySide6.QtGui import QFont
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     p = QPainter(pm)
     p.setRenderHint(QPainter.Antialiasing)
-    f = QFont("Segoe UI Emoji")
+    f = p.font()
     f.setPixelSize(max(10, int(size * 0.82)))
     p.setFont(f)
     p.drawText(QRectF(0, 0, size, size), Qt.AlignCenter, text)
@@ -167,8 +182,6 @@ def make_emoji_pixmap(text: str, size: int = 18) -> QPixmap:
 
 def make_avatar_pixmap(user: dict | None, size: int = 40) -> QPixmap:
     """用户头像：上传的 data URL / 3 个默认头像 / 没头像用名字首字。"""
-    from PySide6.QtGui import QFont
-
     pm = QPixmap(size, size)
     pm.fill(Qt.transparent)
     av = str((user or {}).get("avatar") or "")
@@ -210,116 +223,205 @@ def make_avatar_pixmap(user: dict | None, size: int = 40) -> QPixmap:
     return pm
 
 
+class ElidedLabel(QLabel):
+    """单行纯文本，随可用宽度重新计算省略位置。"""
+
+    def __init__(self, text: str):
+        super().__init__()
+        self.setTextFormat(Qt.PlainText)
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self.set_full_text(text)
+
+    def set_full_text(self, text):
+        self.full_text = " ".join(text.splitlines())
+        self.setAccessibleName(self.full_text)
+        self.setToolTip(f"<qt>{_html_escape(self.full_text)}</qt>")
+        self._elide()
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._elide()
+
+    def _elide(self):
+        self.setText(self.fontMetrics().elidedText(self.full_text, Qt.ElideRight, self.width()))
+
+
+class _CardCover(QFrame):
+    """在绘制时按可用宽高比取图像中央区域，避免网格缩放时拉伸预览。"""
+
+    def __init__(self, bp: dict, kind: str, compare_button):
+        super().__init__()
+        self.setObjectName("cover")
+        self.setProperty("kind", kind)
+        self.setFixedHeight(132)
+        self.image = QPixmap()
+        preview = str(bp.get("preview") or "")
+        if preview.startswith("data:image/") and ";base64," in preview:
+            try:
+                self.image.loadFromData(base64.b64decode(preview.split(",", 1)[1]))
+            except ValueError:
+                pass
+        self.sky = QPixmap()
+        if self.image.isNull():
+            self.image.load(str(asset_path(f"defaults/{kind}.png")))
+            if kind == "mecha" and not self.image.isNull():
+                self.sky = self.image.scaled(8, 8, Qt.IgnoreAspectRatio, Qt.SmoothTransformation)
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(12, 11, 12, 8)
+        badges = QHBoxLayout()
+        badges.addWidget(chip(kind))
+        badges.addStretch()
+        if bp.get("subscribed"):
+            state = QLabel("✓ 已订阅")
+            state.setStyleSheet("background: #113e3d; color: #a1ebdc; font-size: 11px;"
+                                "border-radius: 10px; padding: 3px 9px;")
+            badges.addWidget(state)
+        layout.addLayout(badges)
+        layout.addStretch()
+        bottom = QHBoxLayout()
+        if bp.get("game_version"):
+            version = ElidedLabel(str(bp["game_version"]))
+            version.setStyleSheet("font-size: 11px; color: #c5d7de;")
+            bottom.addWidget(version, 1)
+        else:
+            bottom.addStretch()
+        if compare_button is not None:
+            bottom.addWidget(compare_button)
+        layout.addLayout(bottom)
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self.image.isNull() or self.rect().isEmpty():
+            return
+        target = QRectF(self.rect())
+        source = QRectF(self.image.rect())
+        scale = min(source.width() / target.width(), source.height() / target.height())
+        crop = QRectF(target)
+        crop.setSize(target.size() * scale)
+        crop.moveCenter(source.center())
+
+        path = QPainterPath()
+        path.addRoundedRect(target.adjusted(0, 0, 0, 13), 13, 13)
+        shade = QLinearGradient(0, 0, 0, target.height())
+        shade.setColorAt(0, QColor(3, 16, 23, 64))
+        shade.setColorAt(0.56, QColor(3, 16, 23, 0))
+        shade.setColorAt(1, QColor(3, 16, 23, 202))
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.Antialiasing | QPainter.SmoothPixmapTransform)
+        painter.setClipPath(path)
+        if not self.sky.isNull() and crop.width() < source.width():
+            # 机甲默认图左右各有图文。窄列保留整幅，下对齐，用顶部底色衔接徽章。
+            image_top = target.height() - source.height() * target.width() / source.width()
+            painter.drawPixmap(QRectF(0, 0, target.width(), image_top), self.sky,
+                               QRectF(0, 0, self.sky.width(), 1))
+            painter.drawPixmap(target.adjusted(0, image_top, 0, 0), self.image, source)
+        else:
+            painter.drawPixmap(target, self.image, crop)
+        painter.fillRect(target, shade)
+        painter.end()
+
+
+def _card_count(value: int) -> str:
+    if value >= 100_000_000:
+        return f"{value / 100_000_000:.1f}亿"
+    if value >= 10_000:
+        return f"{value / 10_000:.1f}万"
+    return str(value)
+
+
 class BlueprintCard(QFrame):
-    """广场里的卡片。点一下进详情。"""
+    """广场、订阅和个人主页共用的蓝图卡片。"""
 
     clicked = Signal(int)
 
-    def __init__(self, bp: dict, parent=None):
+    def __init__(self, bp: dict, parent=None, *, compare_button=None):
         super().__init__(parent)
         self.bp = bp
         self.setObjectName("bpcard")
         self.setAttribute(Qt.WA_Hover, True)
         self.setCursor(Qt.PointingHandCursor)
-        self.setFixedHeight(182)
-        self.setMinimumWidth(0)
+        self.setFocusPolicy(Qt.StrongFocus)
+        self.setFixedHeight(248)
         self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.setStyleSheet("""
+            QFrame#bpcard:focus { border-color: #74d8c7; }
+            QLabel[kindchip="true"] { background: rgba(5, 21, 29, 230); font-weight: 600; }
+        """)
 
-        kind = bp.get("kind") or "factory"
+        kind = valid_kind(bp.get("kind"))
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
-
-        pv = str(bp.get("preview") or "")
-        pm = QPixmap()
-        loaded = False
-        if pv.startswith("data:image/") and ";base64," in pv:
-            try:
-                raw = base64.b64decode(pv.split(",", 1)[1])
-                loaded = pm.loadFromData(QByteArray(raw)) and not pm.isNull()
-            except Exception:
-                loaded = False
-        if not loaded:
-            # 没有作者预览图时，用按三大分类做的游戏默认示意图
-            fallback = {"factory": "factory.png", "dyson_sphere": "dyson_sphere.png",
-                        "mecha": "mecha.png"}.get(kind, "factory.png")
-            loaded = pm.load(str(asset_path("defaults/" + fallback))) and not pm.isNull()
-        if loaded:
-            pic = QLabel()
-            pic.setFixedHeight(120)
-            pic.setScaledContents(True)
-            pic.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-            pic.setMinimumWidth(0)
-            pic.setPixmap(pm)
-            pic.setStyleSheet("border-top-left-radius: 14px; border-top-right-radius: 14px;")
-            root.addWidget(pic)
-            self.setFixedHeight(302)
-
-        cover = QFrame()
-        cover.setObjectName("cover")
-        cover.setProperty("kind", kind)
-        cover.setFixedHeight(68)
-        cv = QVBoxLayout(cover)
-        cv.setContentsMargins(14, 8, 14, 4)
-        cv.setSpacing(0)
-        top = QHBoxLayout()
-        top.setSpacing(6)
-        top.addWidget(chip(kind))
-        top.addStretch(1)
-        ver = QLabel(str(bp.get("game_version") or "")[:18])
-        ver.setProperty("role", "muted")
-        ver.setStyleSheet("font-size: 11px;")
-        top.addWidget(ver)
-        cv.addLayout(top)
-        mono = QLabel(_truncate(bp.get("title") or "?", 2))
-        mono.setStyleSheet(
-            "font-size: 30px; font-weight: 800; color: rgba(255,255,255,0.10);")
-        cv.addWidget(mono)
-        mono.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        root.addWidget(cover)
+        root.addWidget(_CardCover(bp, kind, compare_button))
 
         body = QVBoxLayout()
-        body.setContentsMargins(14, 8, 14, 10)
-        body.setSpacing(2)
-        t = QLabel(_truncate(bp.get("title") or "未命名蓝图", 30))
-        t.setStyleSheet("font-size: 15px; font-weight: 600;")
-        t.setToolTip(bp.get("title") or "")
-        t.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        body.addWidget(t)
-        cat = (bp.get("category_path") or bp.get("category") or "").replace("/", " › ")
-        author_name = bp.get("author_name") or "佚名"
-        author_txt = sponsor_name_html(_truncate(author_name, 24),
-                                    bool(bp.get("author_sponsor_active")))
-        if cat:
-            author_txt += "  ·  " + _html_escape(cat)
-        author = QLabel(author_txt)
-        author.setTextFormat(Qt.RichText)
-        author.setProperty("role", "muted")
-        author.setStyleSheet("font-size: 12px;")
-        author.setToolTip(author_name + ("  ·  " + cat if cat else ""))
-        author.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        body.addWidget(author)
-        body.addStretch(1)
-
-        rc = bp.get("rating_count") or 0
-        rt = f"{float(bp.get('avg_rating')):.1f}" if rc else "—"
-        stars = "★" if rc else "☆"
-        stats = (f"<span style='color:#ffc857'>{stars}</span> {rt}"
-                 f" <span style='color:#7084a4'>· {rc} 人评</span>"
-                 f" &nbsp;&nbsp; 使用 {bp.get('use_count', 0)}")
-        if (bp.get("kind") or "factory") == "factory":
-            stats += f" &nbsp;&nbsp; 建筑 {bp.get('buildings', 0)}"
-        st = QLabel(stats)
-        st.setTextFormat(Qt.RichText)
-        st.setStyleSheet("font-size: 12px;")
-        st.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-        body.addWidget(st)
+        body.setContentsMargins(14, 10, 14, 11)
+        body.setSpacing(4)
         root.addLayout(body)
 
-    def mouseReleaseEvent(self, event):  # noqa: N802
-        if event.button() == Qt.LeftButton:
+        title = ElidedLabel(bp.get("title") or "未命名蓝图")
+        title.setStyleSheet("font-size: 16px; font-weight: 600;")
+        self.setAccessibleName(f"{kind_label(kind)} · {title.full_text}")
+        heading = QHBoxLayout()
+        heading.addWidget(title, 1)
+        price = int(bp.get("price", 1))
+        cost = QLabel(f"{price} 积分" if price else "免费")
+        color = "#e7bb7b" if price else "#74d8c7"
+        cost.setStyleSheet(f"font-size: 12px; font-weight: 600; color: {color};")
+        heading.addWidget(cost)
+        body.addLayout(heading)
+
+        meta = QHBoxLayout()
+        category = (bp.get("category_path") or bp.get("category") or "").replace("/", " › ")
+        author = bp.get("author_name") or "佚名"
+        byline = ElidedLabel(author + ("  ·  " + category if category else ""))
+        byline.setStyleSheet("font-size: 12px; color: #9cb5be;")
+        meta.addWidget(byline, 1)
+        if bp.get("author_sponsor_active"):
+            meta.addWidget(QLabel(sponsor_name_html("", True)))
+        body.addLayout(meta)
+        body.addStretch()
+        body.addWidget(hline())
+        body.addSpacing(3)
+
+        stats = QHBoxLayout()
+        count = bp.get("rating_count") or 0
+        if count and bp.get("avg_rating") is not None:
+            rating = QLabel(f"<span style='color:#ffc857'>★</span> {float(bp['avg_rating']):.1f}"
+                            f" <span style='color:#9cb5be'>({_card_count(count)})</span>")
+            rating.setToolTip(f"{count} 人评分")
+        else:
+            rating = lbl("☆ 暂无评分", "muted")
+        rating.setStyleSheet("font-size: 12px;")
+        stats.addWidget(rating)
+        stats.addStretch()
+        used = bp.get("use_count", 0)
+        usage = f"使用 {_card_count(used)}"
+        full = f"使用 {used}"
+        if kind == "factory":
+            buildings = bp.get("buildings", 0)
+            usage += f"   建筑 {_card_count(buildings)}"
+            full += f"   建筑 {buildings}"
+        values = lbl(usage, "small")
+        values.setToolTip(full)
+        stats.addWidget(values)
+        body.addLayout(stats)
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.rect().contains(event.position().toPoint()):
+            event.accept()
             self.clicked.emit(int(self.bp["id"]))
+            return
         super().mouseReleaseEvent(event)
+
+    def keyPressEvent(self, event):
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Space):
+            event.accept()
+            if not event.isAutoRepeat():
+                self.clicked.emit(int(self.bp["id"]))
+            return
+        super().keyPressEvent(event)
 
 
 def make_white_icon(rel: str, size: int = 20) -> QIcon:

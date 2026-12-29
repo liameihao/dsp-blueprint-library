@@ -16,7 +16,9 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from . import personal
 from .kinds import kind_label
+from .permissions import can_edit_blueprint, is_admin, level_of
 from .product_data import GROUP_ORDER, PRODUCT_TO_GROUP
 
 K_BAYES = 5.0
@@ -24,10 +26,23 @@ PRIOR_MEAN = 3.0
 WEIGHT_RATING = 0.7
 WEIGHT_USAGE = 0.3
 SORTS = ("composite", "rating", "uses", "new")
+_PROFILE_COLUMNS = ("u.id,u.username,u.display_name,u.role,u.level,u.can_upload,u.is_author,"
+                    "u.avatar,u.sponsor_since,u.author_exp,u.bio,u.bilibili_uid,u.equipped,u.created_at")
 
 
 class StoreError(Exception):
     """用户能看懂的业务错误。"""
+
+
+class InsufficientPoints(StoreError):
+    """积分余额不足，本次交易未生效。"""
+
+
+class VersionConflict(StoreError):
+    """反馈已由其他操作更新，不能用旧稿覆盖。"""
+
+
+_UNSET = object()
 
 
 SCHEMA = """
@@ -43,7 +58,6 @@ CREATE TABLE IF NOT EXISTS users (
     claimed_at    INTEGER,
     last_login_at INTEGER,
     first_login_at INTEGER,
-    initial_password TEXT NOT NULL DEFAULT '',
     avatar        TEXT NOT NULL DEFAULT '',
     points        INTEGER NOT NULL DEFAULT 0,
     last_checkin_day TEXT NOT NULL DEFAULT '',
@@ -70,7 +84,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     token      TEXT PRIMARY KEY,
     user_id    INTEGER NOT NULL,
     created_at INTEGER NOT NULL,
-    expires_at INTEGER NOT NULL
+    expires_at INTEGER NOT NULL,
+    can_sync   INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS blueprints (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -245,20 +260,40 @@ def _now() -> int:
     return int(time.time())
 
 
-def _bp_owner(bp: dict, actor: dict | None) -> bool:
-    """作者 / 上传者 / 署名里带自己名字的联合作者 / 管理员。"""
-    if not bp or not actor:
-        return False
-    if int(actor.get("level") or 5) <= 2:
-        return True
-    if bp.get("author_id") == actor.get("id") or bp.get("uploader_id") == actor.get("id"):
-        return True
-    dn = (actor.get("display_name") or "").strip()
-    return bool(dn) and dn in (bp.get("author_name") or "")
-
-
 def _tags_to_list(raw: str) -> list[str]:
     return [t.strip() for t in (raw or "").replace("，", ",").split(",") if t.strip()]
+
+
+def _catalog_filters(q: str, kind: str, include_hidden: bool = False) -> tuple[list[str], list[Any]]:
+    """列表和各筛选项的计数必须从同一组搜索结果出发。"""
+    where = [] if include_hidden else ["status='published'"]
+    args = []
+    if kind:
+        where.append("kind=?")
+        args.append(kind)
+    if q:
+        # 故意不搜 description：整理者等署名不应混入作者搜索。
+        where.append("(title LIKE ? OR author_name LIKE ? OR tags LIKE ? OR final_product LIKE ?"
+                     " OR outputs_json LIKE ?)")
+        args.extend([f"%{q}%"] * 5)
+    return where, args
+
+
+def _category_path(path: str, category: str) -> str:
+    for value in (path, category):
+        parts = [p.strip() for p in (value or "").split("/") if p.strip()]
+        if parts:
+            return "/".join(parts)
+    return "未分类"
+
+
+def _legacy_rate(raw) -> float | None:
+    """旧库 REAL 列也可能含文字。无法解析时保留原始记录，界面按未记录显示。"""
+    try:
+        rate = float(raw)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return rate if math.isfinite(rate) and rate >= 0 else None
 
 
 def _outputs_of(row) -> list[dict]:
@@ -274,8 +309,12 @@ def _outputs_of(row) -> list[dict]:
         return []
     name = str(row["final_product"] or "").strip()
     if name and name != "未分类":
-        return [{"product": name, "per_minute": float(row["per_minute"] or 0)}]
+        return [{"product": name, "per_minute": _legacy_rate(row["per_minute"])}]
     return []
+
+
+def _product_names(row) -> set[str]:
+    return {str(o["product"]).strip() for o in _outputs_of(row)} or {"未分类"}
 
 
 def _version_family(raw: str) -> str:
@@ -301,11 +340,15 @@ class Store:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         with self.conn() as c:
             c.execute("PRAGMA journal_mode=WAL")
-            c.executescript(SCHEMA)
+            # executescript 会先提交已有事务。把 BEGIN 放进脚本，让建表、加列和回填一同回滚。
+            c.executescript("BEGIN IMMEDIATE;\n" + SCHEMA + personal.SCHEMA)
             self._migrate(c)
 
     def _migrate(self, c: sqlite3.Connection) -> None:
         """老库加字段：不会丢数据。"""
+        if "can_sync" not in {r[1] for r in c.execute("PRAGMA table_info(sessions)")}:
+            # 旧会话没有来源标记，保留登录状态，本机重新登录后再启用后台同步。
+            c.execute("ALTER TABLE sessions ADD COLUMN can_sync INTEGER NOT NULL DEFAULT 0")
         ucols = {r[1] for r in c.execute("PRAGMA table_info(users)")}
         if "can_upload" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN can_upload INTEGER NOT NULL DEFAULT 0")
@@ -314,22 +357,26 @@ class Store:
             c.execute("ALTER TABLE blueprints ADD COLUMN kind TEXT NOT NULL DEFAULT 'factory'")
         if "category_path" not in bcols:
             c.execute("ALTER TABLE blueprints ADD COLUMN category_path TEXT NOT NULL DEFAULT ''")
-        # v0.4：权限等级 / 作者认领 / 管理员可见的初始密码
+        # v0.4：权限等级 / 作者认领
         if "level" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN level INTEGER NOT NULL DEFAULT 5")
             c.execute("UPDATE users SET level=1 WHERE role='admin'")
         if "is_author" not in ucols:
+            # 旧库中的普通注册用户并非待认领的作者，不能自动授权或在认领期后注销。
             c.execute("ALTER TABLE users ADD COLUMN is_author INTEGER NOT NULL DEFAULT 0")
-            c.execute("UPDATE users SET is_author=1 WHERE role<>'admin'")
-        if "claimed_at" not in ucols:
-            c.execute("ALTER TABLE users ADD COLUMN claimed_at INTEGER")
         if "last_login_at" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN last_login_at INTEGER")
-        if "initial_password" not in ucols:
-            c.execute("ALTER TABLE users ADD COLUMN initial_password TEXT NOT NULL DEFAULT ''")
+        if "initial_password" in ucols:
+            # 旧版另存过明文。保留兼容列，登录继续使用原来的加盐哈希。
+            c.execute("UPDATE users SET initial_password='' WHERE initial_password<>''")
         if "first_login_at" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN first_login_at INTEGER")
             c.execute("UPDATE users SET first_login_at=last_login_at WHERE first_login_at IS NULL")
+        if "claimed_at" not in ucols:
+            c.execute("ALTER TABLE users ADD COLUMN claimed_at INTEGER")
+            # 初次登录即认领。避免升级后把有登录记录的旧作者当作未认领账号注销。
+            c.execute("UPDATE users SET claimed_at=CASE WHEN first_login_at>0 THEN first_login_at"
+                      " ELSE last_login_at END WHERE is_author=1 AND (first_login_at>0 OR last_login_at>0)")
         if "avatar" not in ucols:
             c.execute("ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT ''")
         for col, ddl in (
@@ -367,7 +414,10 @@ class Store:
             " WHERE kind='factory' AND TRIM(COALESCE(outputs_json,'')) IN ('', '[]')"
             "   AND TRIM(COALESCE(final_product,'')) NOT IN ('', '未分类')"
             "   AND COALESCE(per_minute,0)>0").fetchall():
-            outs = json.dumps([{"product": r["final_product"], "per_minute": float(r["per_minute"])}],
+            rate = _legacy_rate(r["per_minute"])
+            if not rate:
+                continue
+            outs = json.dumps([{"product": r["final_product"], "per_minute": rate}],
                               ensure_ascii=False)
             c.execute("UPDATE blueprints SET outputs_json=? WHERE id=?", (outs, r["id"]))
         rcols = {r[1] for r in c.execute("PRAGMA table_info(reports)")}
@@ -400,8 +450,9 @@ class Store:
             c.execute("INSERT INTO ratings (user_id, blueprint_id, stars, created_at, updated_at)"
                       " SELECT user_id, blueprint_id, stars, created_at, updated_at FROM ratings_old_v03")
             c.execute("DROP TABLE ratings_old_v03")
-        # 管理员默认算有上传资格
-        c.execute("UPDATE users SET can_upload=1 WHERE role='admin' AND can_upload=0")
+        # level 是权限依据，role 仅供旧客户端使用。管理员的隐含上传资格不能写成永久授权。
+        c.execute("UPDATE users SET role='admin' WHERE level IN (1,2) AND role<>'admin'")
+        c.execute("UPDATE users SET role='member' WHERE level NOT IN (1,2) AND role='admin'")
 
     @contextmanager
     def conn(self):
@@ -437,7 +488,7 @@ class Store:
         with self.conn() as c:
             rows = c.execute(
                 "SELECT id, username, display_name, role, can_upload, level, is_author,"
-                " claimed_at, last_login_at, first_login_at, initial_password, avatar, created_at,"
+                " claimed_at, last_login_at, first_login_at, avatar, created_at,"
                 " points, member_until, member_plan, sponsor_since, author_points, author_exp,"
                 " bio, bilibili_uid, equipped"
                 " FROM users ORDER BY id"
@@ -447,18 +498,24 @@ class Store:
     def create_user(self, username: str, password_hash: str, display_name: str,
                     role: str = "member", can_upload: int = 0,
                     *, level: int = 5, is_author: int = 0,
-                    initial_password: str = "") -> int:
+                    initial_password: str = "", require_empty: bool = False) -> int:
+        """initial_password 仅兼容旧调用，不使用或保存。"""
         if role == "admin" and level == 5:
             level = 1  # 老调用方式：建 role=admin 的默认就是天尊
+        role = "admin" if is_admin({"level": level}) else "member"
         try:
             with self.conn() as c:
+                if require_empty:
+                    c.execute("BEGIN IMMEDIATE")
+                    if c.execute("SELECT 1 FROM users LIMIT 1").fetchone():
+                        raise StoreError("已经初始化过了，直接登录。")
                 cur = c.execute(
                     "INSERT INTO users (username, display_name, password_hash, role,"
-                    " can_upload, created_at, level, is_author, initial_password)"
-                    " VALUES (?,?,?,?,?,?,?,?,?)",
+                    " can_upload, created_at, level, is_author)"
+                    " VALUES (?,?,?,?,?,?,?,?)",
                     (username, display_name or username, password_hash, role,
-                     1 if (can_upload or role == "admin") else 0, _now(),
-                     int(level), 1 if is_author else 0, initial_password or ""),
+                     1 if (can_upload or level == 1) else 0, _now(),
+                     int(level), 1 if is_author else 0),
                 )
                 return int(cur.lastrowid)
         except sqlite3.IntegrityError as exc:
@@ -472,14 +529,16 @@ class Store:
             user = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
             if not user:
                 raise StoreError("没有这个用户。")
-            if user["role"] == "admin" or user["can_upload"]:
+            if level_of(dict(user)) == 6:
+                raise StoreError("游客账号不能领取上传资格。")
+            if is_admin(dict(user)) or user["can_upload"] or user["is_author"]:
                 raise StoreError("这个账号已经有上传资格了。")
             inv = c.execute("SELECT * FROM invites WHERE code=?", (code,)).fetchone()
             if not inv:
                 raise StoreError("上传邀请码不存在。")
             if inv["used_by"]:
                 raise StoreError("这个上传邀请码已经被用过了。")
-            if inv["expires_at"] and inv["expires_at"] < _now():
+            if inv["expires_at"] and inv["expires_at"] <= _now():
                 raise StoreError("这个上传邀请码过期了。")
             c.execute("UPDATE invites SET used_by=?, used_at=? WHERE code=?",
                       (user_id, _now(), code))
@@ -493,25 +552,42 @@ class Store:
             c.execute("UPDATE users SET can_upload=? WHERE id=?", (1 if on else 0, user_id))
 
     def set_password_hash(self, user_id: int, password_hash: str,
-                          plain_password: str | None = None) -> None:
+                          plain_password: str | None = None, *, keep_token: str | None = None,
+                          profile: dict | None = None, expected_password_hash: str | None = None) -> None:
+        """兼容旧参数 plain_password，但只写哈希。改密与注销旧会话不可分开提交。"""
         with self.conn() as c:
-            if plain_password is None:
-                c.execute("UPDATE users SET password_hash=? WHERE id=?", (password_hash, user_id))
-            else:
-                c.execute("UPDATE users SET password_hash=?, initial_password=? WHERE id=?",
-                          (password_hash, plain_password, user_id))
+            changed = c.execute("UPDATE users SET password_hash=? WHERE id=?"
+                                " AND (? IS NULL OR password_hash=?)",
+                                (password_hash, user_id, expected_password_hash, expected_password_hash))
+            if not changed.rowcount:
+                raise StoreError("账号或密码已变化，请重新登录。")
+            if profile:
+                self._update_user(c, user_id, profile)
+            if keep_token is not None:
+                c.execute("DELETE FROM sessions WHERE user_id=? AND token<>?", (user_id, keep_token))
+                self._forget_inactive_user(c, user_id)
 
     def touch_login(self, user_id: int) -> None:
         """登录成功：记 last_login_at；作者账号第一次登录算认领。"""
-        now = _now()
         with self.conn() as c:
-            c.execute("UPDATE users SET last_login_at=?, first_login_at=COALESCE(first_login_at, ?),"
-                      " claimed_at=COALESCE(claimed_at, CASE WHEN is_author=1 THEN ? ELSE NULL END)"
-                      " WHERE id=?", (now, now, now, user_id))
+            self._touch_login(c, user_id, _now())
+
+    @staticmethod
+    def _touch_login(c, user_id: int, now: int) -> None:
+        c.execute("UPDATE users SET last_login_at=?, first_login_at=COALESCE(first_login_at, ?),"
+                  " claimed_at=COALESCE(claimed_at, CASE WHEN is_author=1 THEN ? ELSE NULL END)"
+                  " WHERE id=?", (now, now, now, user_id))
 
     def update_user(self, user_id: int, **fields) -> None:
+        with self.conn() as c:
+            self._update_user(c, user_id, fields)
+
+    @staticmethod
+    def _update_user(c, user_id: int, fields: dict) -> None:
+        if "level" in fields:
+            fields = {**fields, "role": "admin" if is_admin(fields) else "member"}
         allowed = {"display_name", "can_upload", "role", "level", "is_author",
-                   "claimed_at", "last_login_at", "first_login_at", "initial_password", "avatar",
+                   "claimed_at", "last_login_at", "first_login_at", "avatar",
                    "bio", "bilibili_uid", "points", "member_until", "member_plan",
                    "author_points", "author_exp", "equipped", "last_checkin_day"}
         sets = []
@@ -523,24 +599,40 @@ class Store:
         if not sets:
             return
         args.append(user_id)
-        with self.conn() as c:
-            c.execute(f"UPDATE users SET {', '.join(sets)} WHERE id=?", args)
+        c.execute(f"UPDATE users SET {', '.join(sets)} WHERE id=?", args)
+        if level_of(fields) == 6:
+            c.execute("DELETE FROM settings WHERE key='active_user_id' AND value=?", (str(user_id),))
 
     def delete_other_sessions(self, user_id: int, keep_token: str = "") -> int:
         with self.conn() as c:
             cur = c.execute("DELETE FROM sessions WHERE user_id=? AND token<>?",
                             (user_id, keep_token or ""))
+            self._forget_inactive_user(c, user_id)
             return cur.rowcount
 
     # --------------------------------------------------------------- sessions
 
-    def create_session(self, user_id: int, token: str, ttl: int = 30 * 24 * 3600) -> None:
+    def create_session(self, user_id: int, token: str, ttl: int = 30 * 24 * 3600, *,
+                       expected_password_hash: str | None = None, login: bool = False,
+                       activate: bool = True) -> None:
+        """密码校验后可能已发生改密。签发会话、认领作者和切换同步账号需原子提交。"""
         with self.conn() as c:
-            c.execute("DELETE FROM sessions WHERE expires_at < ?", (_now(),))
+            c.execute("BEGIN IMMEDIATE")
+            user = c.execute("SELECT password_hash,level FROM users WHERE id=?", (user_id,)).fetchone()
+            if not user or (expected_password_hash is not None and user[0] != expected_password_hash):
+                raise StoreError("账号或密码已变化，请重新登录。")
+            now = _now()
+            c.execute("DELETE FROM sessions WHERE expires_at <= ?", (now,))
+            can_sync = bool(activate and user["level"] != 6)
             c.execute(
-                "INSERT INTO sessions (token, user_id, created_at, expires_at) VALUES (?,?,?,?)",
-                (token, user_id, _now(), _now() + ttl),
+                "INSERT INTO sessions (token, user_id, created_at, expires_at, can_sync) VALUES (?,?,?,?,?)",
+                (token, user_id, now, now + ttl, can_sync),
             )
+            if login:
+                self._touch_login(c, user_id, now)
+                if can_sync:
+                    c.execute("INSERT INTO settings(key,value) VALUES ('active_user_id',?)"
+                              " ON CONFLICT(key) DO UPDATE SET value=excluded.value", (str(user_id),))
 
     def get_user_by_session(self, token: str) -> dict | None:
         if not token:
@@ -553,9 +645,33 @@ class Store:
             ).fetchone()
         return dict(r) if r else None
 
+    def active_sync_user_id(self) -> int | None:
+        """旧库可能只留有活动账号设置，后台同步还需该账号的有效会话。"""
+        with self.conn() as c:
+            row = c.execute(
+                "SELECT u.id FROM users u JOIN sessions s ON s.user_id=u.id"
+                " JOIN settings a ON a.key='active_user_id' AND a.value=CAST(u.id AS TEXT)"
+                " WHERE s.expires_at>? AND s.can_sync=1 AND u.level<>6 LIMIT 1", (_now(),),
+            ).fetchone()
+        return row["id"] if row else None
+
     def delete_session(self, token: str) -> None:
         with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            row = c.execute("SELECT user_id FROM sessions WHERE token=?", (token,)).fetchone()
+            if row is None:
+                return
+            uid = row["user_id"]
             c.execute("DELETE FROM sessions WHERE token=?", (token,))
+            self._forget_inactive_user(c, uid)
+
+    @staticmethod
+    def _forget_inactive_user(c, uid: int) -> None:
+        c.execute(
+            "DELETE FROM settings WHERE key='active_user_id' AND value=?"
+            " AND NOT EXISTS (SELECT 1 FROM sessions WHERE user_id=? AND can_sync=1 AND expires_at>?)",
+            (str(uid), uid, _now()),
+        )
 
     # ---------------------------------------------------------------- invites
 
@@ -625,7 +741,10 @@ class Store:
         row = c.execute("SELECT AVG(stars) AS m, COUNT(*) AS n FROM ratings").fetchone()
         return float(row["m"]) if row["n"] else 3.0
 
-    def _decorate(self, rows: list[sqlite3.Row], viewer_id: int | None = None) -> list[dict]:
+    def _decorate(self, rows: list[sqlite3.Row], viewer_id: int | None = None, *,
+                  sort: str = "", page: slice = slice(None)) -> list[dict]:
+        if not rows or (page.start or 0) >= len(rows):
+            return []
         with self.conn() as c:
             mean = self._mean_rating(c)
             rstats = {
@@ -637,9 +756,7 @@ class Store:
                 r["blueprint_id"]: r["n"]
                 for r in c.execute("SELECT blueprint_id, COUNT(*) n FROM usage GROUP BY blueprint_id")
             }
-            max_uses = c.execute(
-                "SELECT COALESCE(MAX(n), 0) FROM (SELECT COUNT(*) n FROM usage GROUP BY blueprint_id)"
-            ).fetchone()[0]
+            max_uses = max(ustats.values(), default=0)
             my_ratings: dict[int, int] = {}
             my_subs: set[int] = set()
             if viewer_id:
@@ -651,21 +768,41 @@ class Store:
                     r["blueprint_id"]
                     for r in c.execute("SELECT blueprint_id FROM subscriptions WHERE user_id=?", (viewer_id,))
                 }
-        out: list[dict] = []
-        for row in rows:
-            d = dict(row)
-            bpid = d["id"]
+
+        def scores(bpid):
             n, avg = rstats.get(bpid, (0, None))
             uses = ustats.get(bpid, 0)
             bayes = _bayes(avg, n, PRIOR_MEAN)
             norm = math.log1p(uses) / math.log1p(max_uses) if max_uses > 0 else 0.0
             composite = (WEIGHT_RATING * (bayes / 5.0) + WEIGHT_USAGE * norm) * 5.0
+            return round(bayes, 3), round(composite, 3)
+
+        def order(row):
+            bpid = row["id"]
+            if sort == "new":
+                return row["created_at"], bpid
+            bayes, composite = scores(bpid)
+            if sort == "rating":
+                return bayes, rstats.get(bpid, (0, None))[0], bpid
+            if sort == "uses":
+                return ustats.get(bpid, 0), bayes, bpid
+            return composite, bayes, bpid
+
+        # 排序只依赖统计值，分页后再展开标签、物料和产物。
+        if sort:
+            rows.sort(key=order, reverse=True)
+        out: list[dict] = []
+        for row in rows[page]:
+            d = dict(row)
+            bpid = d["id"]
+            n, avg = rstats.get(bpid, (0, None))
+            bayes, composite = scores(bpid)
             d.update(
                 avg_rating=round(avg, 3) if avg is not None else None,
                 rating_count=n,
-                bayes_rating=round(bayes, 3),
-                use_count=uses,
-                composite_score=round(composite, 3),
+                bayes_rating=bayes,
+                use_count=ustats.get(bpid, 0),
+                composite_score=composite,
                 tags_list=_tags_to_list(d.get("tags", "")),
                 my_rating=my_ratings.get(bpid, 0),
                 my_rated=bpid in my_ratings,
@@ -679,22 +816,15 @@ class Store:
                 d["inputs"] = [x for x in ins if isinstance(x, dict)] if isinstance(ins, list) else []
             except Exception:
                 d["inputs"] = []
+            d["per_minute"] = _legacy_rate(d.get("per_minute"))
             d["outputs"] = _outputs_of(d)
             out.append(d)
         # 赞助者标只挂“作者”本人；佚名不能因为上传者是赞助者就冒出一个标。
-        sponsor_by_id: dict[int, bool] = {}
-        sponsor_by_name: dict[str, bool] = {}
         with self.conn() as c:
-            for ur in c.execute("SELECT id, display_name, sponsor_since FROM users"):
-                active = int(ur["sponsor_since"] or 0) > 0
-                sponsor_by_id[int(ur["id"])] = active
-                if (ur["display_name"] or "").strip():
-                    sponsor_by_name[ur["display_name"].strip()] = active
+            sponsors = {r[0] for r in c.execute("SELECT id FROM users WHERE sponsor_since>0")}
         for d in out:
-            aid = int(d.get("author_id") or 0)
             aname = (d.get("author_name") or "").strip()
-            active = sponsor_by_id.get(aid, False) if aid else sponsor_by_name.get(aname, False)
-            d["author_sponsor_active"] = bool(active) if aname and aname != "佚名" else False
+            d["author_sponsor_active"] = aname not in ("", "佚名") and d.get("author_id") in sponsors
         return out
 
     def get_blueprint(self, blueprint_id: int, viewer_id: int | None = None) -> dict | None:
@@ -711,33 +841,18 @@ class Store:
                         author_id: int | None = None, page: int = 1, page_size: int = 24,
                         viewer_id: int | None = None, include_hidden: bool = False,
                         uploader_id: int | None = None) -> dict:
-        where = []
-        args: list[Any] = []
-        if not include_hidden:
-            where.append("status='published'")
-        if q:
-            like = f"%{q}%"
-            # 故意不搜 description：很多人“整理：XXX”，搜自己的名字会出来一堆不是自己的作者。
-            where.append("(title LIKE ? OR author_name LIKE ? OR tags LIKE ? OR final_product LIKE ?"
-                         " OR outputs_json LIKE ?)")
-            args += [like, like, like, like, like]
+        where, args = _catalog_filters(q, kind, include_hidden)
         if category:
             where.append("category=?")
             args.append(category)
         if category_path:
-            esc = category_path.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
-            where.append("(category_path = ? OR category_path LIKE ? ESCAPE '\\')")
-            args += [category_path, esc + "/%"]
-        if kind:
-            where.append("kind=?")
-            args.append(kind)
-        if product:
-            if product == "未分类":
-                where.append("TRIM(COALESCE(final_product,'')) IN ('', '未分类')")
-            else:
-                where.append("(final_product=? OR EXISTS (SELECT 1 FROM json_each(outputs_json)"
-                             " WHERE json_extract(value,'$.product')=?))")
-                args += [product, product]
+            # 目录按完整层级匹配，文件夹名里的 % 和 _ 都是普通字符。
+            where.append("instr(catalog_path(category_path, category) || '/', ?) = 1")
+            args.append(_category_path(category_path, "") + "/")
+        if product and product != "未分类":
+            # 先缩小候选集，含 JSON 转义的旧记录留给下方的精确判断。
+            where.append("(instr(final_product, ?) OR instr(outputs_json, ?) OR instr(outputs_json, '\\'))")
+            args.extend([product, product])
         if author:
             where.append("author_name LIKE ?")
             args.append(f"%{author}%")
@@ -745,11 +860,8 @@ class Store:
             where.append("uploader_id=?")
             args.append(uploader_id)
         if owner_id is not None:
-            where.append(
-                "(uploader_id=? OR author_id=?"
-                " OR (COALESCE((SELECT display_name FROM users WHERE id=?), '') <> ''"
-                " AND author_name LIKE '%' || (SELECT display_name FROM users WHERE id=?) || '%'))")
-            args += [owner_id, owner_id, owner_id, owner_id]
+            where.append("(uploader_id=? OR author_id=?)")
+            args += [owner_id, owner_id]
         if author_id is not None:
             where.append("author_id=?")
             args.append(author_id)
@@ -757,7 +869,11 @@ class Store:
         if where:
             sql += " WHERE " + " AND ".join(where)
         with self.conn() as c:
+            if category_path:
+                c.create_function("catalog_path", 2, _category_path)
             rows = c.execute(sql, args).fetchall()
+        if product:
+            rows = [r for r in rows if product in _product_names(r)]
         if version_family:
             rows = [r for r in rows if _version_family(r["game_version"]) == version_family]
         if tag:
@@ -766,23 +882,13 @@ class Store:
         if without_tag:
             ban = [t.strip() for t in str(without_tag).split(",") if t.strip()]
             rows = [r for r in rows if not any(t in _tags_to_list(r["tags"]) for t in ban)]
-        items = self._decorate(rows, viewer_id)
-        if sort == "rating":
-            items.sort(key=lambda x: (-x["bayes_rating"], -x["rating_count"], -x["id"]))
-        elif sort == "uses":
-            items.sort(key=lambda x: (-x["use_count"], -x["bayes_rating"], -x["id"]))
-        elif sort == "new":
-            items.sort(key=lambda x: (-x["created_at"], -x["id"]))
-        elif sort == "composite":
-            items.sort(key=lambda x: (-x["composite_score"], -x["bayes_rating"], -x["id"]))
-        else:
-            sort = "composite"
-            items.sort(key=lambda x: (-x["composite_score"], -x["bayes_rating"], -x["id"]))
-        total = len(items)
+        sort = sort if sort in SORTS else "composite"
+        total = len(rows)
         page = max(1, int(page or 1))
         page_size = max(1, min(100, int(page_size or 24)))
         start = (page - 1) * page_size
-        return {"items": items[start:start + page_size], "total": total,
+        items = self._decorate(rows, viewer_id, sort=sort, page=slice(start, start + page_size))
+        return {"items": items, "total": total,
                 "page": page, "page_size": page_size, "sort": sort}
 
     def update_blueprint(self, blueprint_id: int, **fields) -> None:
@@ -801,7 +907,14 @@ class Store:
         args.append(_now())
         args.append(blueprint_id)
         with self.conn() as c:
+            if "author_id" in fields:
+                c.execute("BEGIN IMMEDIATE")
+                previous = c.execute("SELECT author_id FROM blueprints WHERE id=?",
+                                     (blueprint_id,)).fetchone()
             c.execute(f"UPDATE blueprints SET {', '.join(sets)} WHERE id=?", args)
+            if "author_id" in fields and previous and previous[0] != fields["author_id"]:
+                self._update_author_exp(c, user_id=previous[0])
+                self._update_author_exp(c, user_id=fields["author_id"])
 
     def categories(self) -> list[dict]:
         with self.conn() as c:
@@ -817,15 +930,7 @@ class Store:
         categories: 一级分类 → children（第二级）带数量；
         versions:   "0.10.x" 这种大版本组带数量。
         """
-        where = ["status='published'"]
-        args: list[Any] = []
-        if kind:
-            where.append("kind=?")
-            args.append(kind)
-        if q:
-            like = f"%{q}%"
-            where.append("(title LIKE ? OR author_name LIKE ? OR tags LIKE ?)")
-            args += [like, like, like]
+        where, args = _catalog_filters(q, kind)
         with self.conn() as c:
             rows = c.execute(
                 "SELECT category, category_path, game_version, kind, tags, final_product,"
@@ -842,28 +947,20 @@ class Store:
         for r in rows:
             kind_val = r["kind"] or "factory"
             kinds[kind_val] = kinds.get(kind_val, 0) + 1
-            path = (r["category_path"] or "").strip()
-            if not path:
-                path = (r["category"] or "未分类").strip() or "未分类"
-            parts = [p for p in path.split("/") if p]
-            top = parts[0] if parts else "未分类"
+            parts = _category_path(r["category_path"], r["category"]).split("/")
+            top = parts[0]
             tops[top] = tops.get(top, 0) + 1
             if len(parts) > 1:
                 ch = children.setdefault(top, {})
-                suffix = "/".join(parts[1:])
-                ch[suffix] = ch.get(suffix, 0) + 1
+                for depth in range(2, len(parts) + 1):
+                    suffix = "/".join(parts[1:depth])
+                    ch[suffix] = ch.get(suffix, 0) + 1
             vf = _version_family(r["game_version"])
             versions[vf] = versions.get(vf, 0) + 1
-            for tg in _tags_to_list(r["tags"] or ""):
+            for tg in set(_tags_to_list(r["tags"])):
                 tag_counts[tg] = tag_counts.get(tg, 0) + 1
-            outs = _outputs_of(r)
-            if outs:
-                for o in outs:
-                    prod = str(o.get("product") or "").strip()
-                    if prod:
-                        product_counts[prod] = product_counts.get(prod, 0) + 1
-            else:
-                product_counts["未分类"] = product_counts.get("未分类", 0) + 1
+            for prod in _product_names(r):
+                product_counts[prod] = product_counts.get(prod, 0) + 1
         cats = []
         # 分类按原文件夹的 A→Z 排（不是按数量）
         for name, n in sorted(tops.items(), key=lambda kv: kv[0].lower()):
@@ -900,13 +997,20 @@ class Store:
 
     # ----------------------------------------------------------------- ratings
 
+    @staticmethod
+    def _published_for_update(c, blueprint_id: int):
+        c.execute("BEGIN IMMEDIATE")
+        row = c.execute("SELECT * FROM blueprints WHERE id=? AND status='published'",
+                        (blueprint_id,)).fetchone()
+        if not row:
+            raise StoreError("没有这张蓝图，或蓝图已下架。")
+        return row
+
     def rate(self, user_id: int, blueprint_id: int, stars: int) -> dict:
-        if not isinstance(stars, int) or not (0 <= stars <= 5):
+        if type(stars) is not int or not (0 <= stars <= 5):
             raise StoreError("星星只能是 0 到 5。")
         with self.conn() as c:
-            row = c.execute("SELECT id FROM blueprints WHERE id=?", (blueprint_id,)).fetchone()
-            if not row:
-                raise StoreError("没有这张蓝图。")
+            row = self._published_for_update(c, blueprint_id)
             now = _now()
             c.execute(
                 "INSERT INTO ratings (user_id, blueprint_id, stars, created_at, updated_at)"
@@ -914,16 +1018,18 @@ class Store:
                 " DO UPDATE SET stars=excluded.stars, updated_at=excluded.updated_at",
                 (user_id, blueprint_id, stars, now, now),
             )
-        self.recompute_author_exp(blueprint_id=blueprint_id)
-        return self.get_blueprint(blueprint_id, user_id) or {}
+            self._update_author_exp(c, blueprint_id=blueprint_id)
+        # 只返回写入时确认可见的蓝图，避免提交后又读到管理员刚下架编辑的内容。
+        return self._decorate([row], user_id)[0]
 
     def clear_rating(self, user_id: int, blueprint_id: int) -> dict:
         """取消评分：删掉这一票，回到没打分的状态。"""
         with self.conn() as c:
+            row = self._published_for_update(c, blueprint_id)
             c.execute("DELETE FROM ratings WHERE user_id=? AND blueprint_id=?",
                       (user_id, blueprint_id))
-        self.recompute_author_exp(blueprint_id=blueprint_id)
-        return self.get_blueprint(blueprint_id, user_id) or {}
+            self._update_author_exp(c, blueprint_id=blueprint_id)
+        return self._decorate([row], user_id)[0]
 
     # ----------------------------------------------------------- subscriptions
 
@@ -934,21 +1040,24 @@ class Store:
                 (user_id, blueprint_id)).fetchone()
         return bool(r)
 
-    def set_subscription(self, user_id: int, blueprint_id: int, on: bool) -> bool:
+    def set_subscription(self, user_id: int, blueprint_id: int, on: bool, *, charge=False) -> bool:
         with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
             row = c.execute("SELECT id,status FROM blueprints WHERE id=?", (blueprint_id,)).fetchone()
             if not row:
                 raise StoreError("没有这张蓝图。")
             if on:
                 if row["status"] != "published":
                     raise StoreError("这张蓝图已下架，订阅不了。")
-                c.execute(
+                inserted = c.execute(
                     "INSERT OR IGNORE INTO subscriptions (user_id, blueprint_id, created_at)"
                     " VALUES (?,?,?)", (user_id, blueprint_id, _now()))
+                if inserted.rowcount and charge:
+                    self._charge_blueprint(c, user_id, blueprint_id)
             else:
                 c.execute("DELETE FROM subscriptions WHERE user_id=? AND blueprint_id=?",
                           (user_id, blueprint_id))
-        self.recompute_author_exp(blueprint_id=blueprint_id)
+            self._update_author_exp(c, blueprint_id=blueprint_id)
         return on
 
     def list_subscribed(self, user_id: int) -> list[dict]:
@@ -964,27 +1073,24 @@ class Store:
 
     def create_report(self, user: dict, blueprint_id: int, reason: str, detail: str = "") -> dict:
         with self.conn() as c:
-            bp = c.execute("SELECT id,title FROM blueprints WHERE id=?", (blueprint_id,)).fetchone()
-            if not bp:
-                raise StoreError("没有这张蓝图。")
-            try:
-                lvl = int(user.get("level") or 5)
-            except (TypeError, ValueError):
-                lvl = 5
+            self._published_for_update(c, blueprint_id)
             cur = c.execute(
                 "INSERT INTO reports (blueprint_id, reporter_id, reporter_name, reporter_level,"
                 " reason, detail, status, created_at) VALUES (?,?,?,?,?,?,'open',?)",
                 (blueprint_id, user.get("id"), user.get("display_name") or user.get("username") or "",
-                 lvl, (reason or "")[:80], (detail or "")[:1000], _now()))
-            rid = int(cur.lastrowid)
-        return self.get_report(rid) or {}
+                 level_of(user), (reason or "")[:80], (detail or "")[:1000], _now()))
+            return self._read_report(c, int(cur.lastrowid)) or {}
 
     def get_report(self, report_id: int) -> dict | None:
         with self.conn() as c:
-            r = c.execute(
-                "SELECT r.*, b.title AS blueprint_title, b.author_name AS blueprint_author,"
-                " b.kind AS blueprint_kind FROM reports r"
-                " LEFT JOIN blueprints b ON b.id=r.blueprint_id WHERE r.id=?", (report_id,)).fetchone()
+            return self._read_report(c, report_id)
+
+    @staticmethod
+    def _read_report(c, report_id: int) -> dict | None:
+        r = c.execute(
+            "SELECT r.*, b.title AS blueprint_title, b.author_name AS blueprint_author,"
+            " b.kind AS blueprint_kind FROM reports r"
+            " LEFT JOIN blueprints b ON b.id=r.blueprint_id WHERE r.id=?", (report_id,)).fetchone()
         return dict(r) if r else None
 
     def list_reports(self, status: str | None = "open") -> list[dict]:
@@ -1022,15 +1128,13 @@ class Store:
                 " FROM reports r LEFT JOIN blueprints b ON b.id=r.blueprint_id"
                 " LEFT JOIN blueprints nb ON nb.id=r.new_blueprint_id")
         with self.conn() as c:
-            allrows = c.execute(base + " ORDER BY r.created_at DESC, r.id DESC").fetchall()
-            me = c.execute("SELECT username, display_name FROM users WHERE id=?", (user_id,)).fetchone()
+            allrows = c.execute(
+                base + " WHERE b.author_id=? OR b.uploader_id=? OR r.reporter_id=?"
+                " ORDER BY r.created_at DESC, r.id DESC", (user_id, user_id, user_id)).fetchall()
             cases = {r["report_id"]: r["id"] for r in c.execute(
                 "SELECT id, report_id FROM arbitration_cases")}
-        names = {x for x in ((me["display_name"] if me else ""), (me["username"] if me else "")) if x}
         authored = [r for r in allrows
-                    if r["blueprint_author_id"] == user_id
-                    or r["blueprint_uploader_id"] == user_id
-                    or any(n in (r["blueprint_author"] or "") for n in names)]
+                    if user_id in (r["blueprint_author_id"], r["blueprint_uploader_id"])]
         reported = [r for r in allrows if r["reporter_id"] == user_id]
         out = {"authored": [], "reported": []}
         for key, rows in (("authored", authored), ("reported", reported)):
@@ -1041,51 +1145,63 @@ class Store:
         return out
 
     def set_report_new_version(self, report_id: int, new_blueprint_id: int,
-                               actor: dict) -> dict:
-        rep = self.get_report(report_id)
-        if not rep:
-            raise StoreError("没有这条举报。")
-        bp = self.get_blueprint(int(rep["blueprint_id"]))
-        if not bp:
-            raise StoreError("被举报的蓝图不在了。")
-        if not _bp_owner(bp, actor):
-            raise StoreError("只有这张蓝图的作者能上传新版本消除举报。")
+                               actor: dict, *, expected_new_blueprint_id=_UNSET) -> dict:
         with self.conn() as c:
-            nb = c.execute("SELECT id FROM blueprints WHERE id=?", (new_blueprint_id,)).fetchone()
-            if not nb:
-                raise StoreError("新版本蓝图不存在。")
+            c.execute("BEGIN IMMEDIATE")
+            rep = self._read_report(c, report_id)
+            if not rep:
+                raise StoreError("没有这条举报。")
+            old_id = rep["blueprint_id"]
+            bp = c.execute("SELECT author_id, uploader_id FROM blueprints WHERE id=?", (old_id,)).fetchone()
+            if not bp or not can_edit_blueprint(actor, dict(bp)):
+                raise StoreError("只有这张蓝图的作者能上传新版本消除举报。")
+            current = rep["new_blueprint_id"]
+            if current == new_blueprint_id:
+                # 上传成功但响应丢失时，重试不能重置反馈进度或已读时间。
+                return rep
+            if rep["status"] not in ("open", "new_version"):
+                raise VersionConflict("这条反馈已处理或进入裁决，请刷新反馈列表。")
+            if expected_new_blueprint_id is not _UNSET and current != expected_new_blueprint_id:
+                raise VersionConflict("这条反馈关联的新版已变化，请刷新反馈列表。")
+            self._link_version(c, old_id, new_blueprint_id, actor["id"])
             c.execute("UPDATE reports SET new_blueprint_id=?, new_version_at=?,"
                       " status='new_version', reporter_ack_at=NULL WHERE id=?",
                       (new_blueprint_id, _now(), report_id))
-        return self.get_report(report_id) or {}
+            return self._read_report(c, report_id) or {}
 
     ARB_VOTE_SECONDS = 48 * 60 * 60
     ARB_MIN_JURORS = 11
 
     def create_arbitration(self, report_id: int, actor: dict, appeal_text: str = "") -> dict:
-        rep = self.get_report(report_id)
-        if not rep:
-            raise StoreError("没有这条举报。")
-        bp = self.get_blueprint(int(rep["blueprint_id"]))
-        if not bp:
-            raise StoreError("被举报的蓝图不在了。")
-        if not _bp_owner(bp, actor):
-            raise StoreError("只有作者能申请裁决。")
         with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            rep = self._read_report(c, report_id)
+            if not rep:
+                raise StoreError("没有这条举报。")
+            bp = c.execute("SELECT author_id,uploader_id,title FROM blueprints WHERE id=?",
+                           (rep["blueprint_id"],)).fetchone()
+            if not bp:
+                raise StoreError("被举报的蓝图不在了。")
+            current = c.execute("SELECT id,level FROM users WHERE id=?", (actor["id"],)).fetchone()
+            if not current or not can_edit_blueprint(dict(current), dict(bp)):
+                raise StoreError("只有作者能申请裁决。")
             ex = c.execute("SELECT id FROM arbitration_cases WHERE report_id=?", (report_id,)).fetchone()
             if ex:
-                return self.get_arbitration_case(int(ex["id"])) or {}
-            now = _now()
-            cur = c.execute(
-                "INSERT INTO arbitration_cases (report_id, blueprint_id, new_blueprint_id,"
-                " author_id, title, description, appeal_text, status, created_at, deadline_at)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?)",
-                (report_id, rep["blueprint_id"], rep.get("new_blueprint_id"),
-                 bp.get("author_id") or actor.get("id"), bp.get("title") or "",
-                 f"举报理由：{rep.get('reason') or ''}\n说明：{rep.get('detail') or ''}".strip(),
-                 (appeal_text or "").strip()[:2000], "voting", now, now + self.ARB_VOTE_SECONDS))
-            cid = int(cur.lastrowid)
-            c.execute("UPDATE reports SET status='arbitration' WHERE id=?", (report_id,))
+                cid = int(ex["id"])
+            else:
+                if rep["status"] not in ("open", "new_version"):
+                    raise StoreError("这条举报已经处理过了。")
+                now = _now()
+                cur = c.execute(
+                    "INSERT INTO arbitration_cases (report_id, blueprint_id, new_blueprint_id,"
+                    " author_id, title, description, appeal_text, status, created_at, deadline_at)"
+                    " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (report_id, rep["blueprint_id"], rep.get("new_blueprint_id"),
+                     bp["author_id"] or actor["id"], bp["title"] or "",
+                     f"举报理由：{rep.get('reason') or ''}\n说明：{rep.get('detail') or ''}".strip(),
+                     (appeal_text or "").strip()[:2000], "voting", now, now + self.ARB_VOTE_SECONDS))
+                cid = int(cur.lastrowid)
+                c.execute("UPDATE reports SET status='arbitration' WHERE id=?", (report_id,))
         return self.get_arbitration_case(cid) or {}
 
     def _arb_case_dict(self, c, row) -> dict:
@@ -1113,6 +1229,7 @@ class Store:
     def get_arbitration_case(self, case_id: int) -> dict | None:
         self.settle_due_arbitrations()
         with self.conn() as c:
+            c.execute("BEGIN")
             row = c.execute(
                 "SELECT a.*, b.title AS blueprint_title, b.author_name AS blueprint_author,"
                 " nb.title AS new_blueprint_title, r.reason AS report_reason,"
@@ -1128,6 +1245,7 @@ class Store:
     def list_arbitration_cases(self) -> list[dict]:
         self.settle_due_arbitrations()
         with self.conn() as c:
+            c.execute("BEGIN")
             rows = c.execute(
                 "SELECT a.*, b.title AS blueprint_title, b.author_name AS blueprint_author,"
                 " nb.title AS new_blueprint_title, r.reason AS report_reason,"
@@ -1140,11 +1258,13 @@ class Store:
                 " a.created_at DESC, a.id DESC").fetchall()
             return [self._arb_case_dict(c, r) for r in rows]
 
-    def _finish_arbitration(self, c, d: dict, votes: list[dict]) -> None:
+    def _finish_arbitration(self, c, d, *, minimum: int) -> None:
+        votes = [dict(v) for v in c.execute(
+            "SELECT vote,weight FROM arbitration_votes WHERE case_id=?", (d["id"],))]
         problem = sum(int(v.get("weight") or 1) for v in votes if int(v["vote"]) > 0)
         ok = sum(int(v.get("weight") or 1) for v in votes if int(v["vote"]) < 0)
         result = "void"
-        if len(votes) >= self.ARB_MIN_JURORS:
+        if len(votes) >= minimum:
             if problem > ok:
                 result = "problem"
             elif ok > problem:
@@ -1159,43 +1279,32 @@ class Store:
 
     def settle_due_arbitrations(self) -> int:
         """过 48 小时就公布：满 11 位判官且多数胜出；没满 11 人 / 平票 = 流局。"""
-        now = _now()
-        changed = 0
+        due = " FROM arbitration_cases WHERE status='voting' AND deadline_at>0 AND deadline_at<=?"
         with self.conn() as c:
-            rows = c.execute("SELECT * FROM arbitration_cases WHERE status='voting'"
-                             " AND deadline_at>0 AND deadline_at<=?", (now,)).fetchall()
+            if not c.execute("SELECT 1" + due + " LIMIT 1", (_now(),)).fetchone():
+                return 0
+            c.execute("BEGIN IMMEDIATE")
+            rows = c.execute("SELECT id,report_id" + due, (_now(),)).fetchall()
             for d in rows:
-                votes = [dict(v) for v in c.execute(
-                    "SELECT * FROM arbitration_votes WHERE case_id=?", (d["id"],)).fetchall()]
-                self._finish_arbitration(c, dict(d), votes)
-                changed += 1
-        return changed
+                self._finish_arbitration(c, d, minimum=self.ARB_MIN_JURORS)
+        return len(rows)
+
+    @staticmethod
+    def _voting_case(c, case_id: int):
+        # 可能等待另一位判官或管理员的写事务，获取写锁后再确认截止时间和状态。
+        c.execute("BEGIN IMMEDIATE")
+        case = c.execute("SELECT * FROM arbitration_cases WHERE id=?", (case_id,)).fetchone()
+        if not case:
+            raise StoreError("没有这个裁决。")
+        if case["status"] != "voting" or 0 < case["deadline_at"] <= _now():
+            raise StoreError("这个裁决已经结束了。")
+        return case
 
     def admin_close_arbitration(self, case_id: int) -> dict:
         """管理员立即结案（测试/人工介入用）——按现有票数，哪怕不满 11 人。"""
         self.settle_due_arbitrations()
         with self.conn() as c:
-            d = c.execute("SELECT * FROM arbitration_cases WHERE id=?", (case_id,)).fetchone()
-            if not d:
-                raise StoreError("没有这个裁决。")
-            if d["status"] != "voting":
-                raise StoreError("这个裁决已经结束了。")
-            votes = [dict(v) for v in c.execute(
-                "SELECT * FROM arbitration_votes WHERE case_id=?", (case_id,)).fetchall()]
-            problem = sum(int(v.get("weight") or 1) for v in votes if int(v["vote"]) > 0)
-            ok = sum(int(v.get("weight") or 1) for v in votes if int(v["vote"]) < 0)
-            result = "void"
-            if votes and problem > ok:
-                result = "problem"
-            elif votes and ok > problem:
-                result = "ok"
-            now = _now()
-            c.execute("UPDATE arbitration_cases SET status=?, result=?, result_at=?, closed_at=?"
-                      " WHERE id=?", ("decided" if result in ("problem", "ok") else "void",
-                                      result, now, now, case_id))
-            c.execute("UPDATE reports SET status=? WHERE id=?",
-                      ("resolved" if result == "problem" else
-                       "dismissed" if result == "ok" else "arbitration_void", d["report_id"]))
+            self._finish_arbitration(c, self._voting_case(c, case_id), minimum=1)
         return self.get_arbitration_case(case_id) or {}
 
     def vote_arbitration(self, case_id: int, user: dict, vote: int, comment: str = "") -> dict:
@@ -1203,16 +1312,18 @@ class Store:
             raise StoreError("vote 只能是 1（有问题）或 -1（没问题）。")
         self.settle_due_arbitrations()
         with self.conn() as c:
-            case = c.execute("SELECT * FROM arbitration_cases WHERE id=?", (case_id,)).fetchone()
-            if not case:
-                raise StoreError("没有这个裁决。")
-            if case["status"] != "voting":
-                raise StoreError("这个裁决已经结束了。")
+            case = self._voting_case(c, case_id)
             rep = c.execute("SELECT reporter_id FROM reports WHERE id=?",
                             (case["report_id"],)).fetchone()
             if user["id"] == case["author_id"] or (rep and user["id"] == rep["reporter_id"]):
                 raise StoreError("当事人（作者 / 举报人）不能投票，但可以看。")
-            lvl = int(user.get("level") or 5)
+            voter = c.execute("SELECT id,username,display_name,level FROM users WHERE id=?",
+                              (user["id"],)).fetchone()
+            if not voter:
+                raise StoreError("没有这个用户。")
+            lvl = level_of(dict(voter))
+            if lvl == 6:
+                raise StoreError("游客账号不能投票。")
             weight = 10 if lvl == 3 else 1
             now = _now()
             c.execute(
@@ -1222,7 +1333,7 @@ class Store:
                 " comment=excluded.comment, user_name=excluded.user_name, user_level=excluded.user_level,"
                 " updated_at=excluded.updated_at",
                 (case_id, user["id"], vote, weight, (comment or "")[:500],
-                 user.get("display_name") or user.get("username") or "", lvl, now, now))
+                 voter["display_name"] or voter["username"] or "", lvl, now, now))
         return self.get_arbitration_case(case_id) or {}
 
     # ------------------------------------------------------------------- usage
@@ -1336,26 +1447,40 @@ class Store:
 
     def add_points(self, user_id: int, delta: int, reason: str = "") -> None:
         with self.conn() as c:
-            c.execute("UPDATE users SET points=points+? WHERE id=?", (int(delta), user_id))
-            c.execute("INSERT INTO point_logs (user_id, delta, reason, created_at) VALUES (?,?,?,?)",
-                      (user_id, int(delta), reason, _now()))
+            c.execute("BEGIN IMMEDIATE")
+            self._change_points(c, user_id, delta, reason)
+
+    @staticmethod
+    def _change_points(c, user_id: int, delta: int, reason: str, *, earned: bool = False) -> int:
+        """在调用方的写事务内同时记余额和流水。SQLite 整数溢出会自动转浮点，需提前检查。"""
+        row = c.execute("SELECT points,author_points FROM users WHERE id=?", (user_id,)).fetchone()
+        if not row:
+            raise StoreError("积分账号不存在，未结算。")
+        if any(type(n) is not int for n in (row["points"], row["author_points"], delta)):
+            raise StoreError("积分数据异常，未结算。")
+        balance = row["points"] + delta
+        income = row["author_points"] + (delta if earned else 0)
+        if any(not -(2**63) <= n < 2**63 for n in (delta, balance, income)):
+            raise StoreError("积分超出可保存的范围，未结算。")
+        c.execute("UPDATE users SET points=?, author_points=? WHERE id=?", (balance, income, user_id))
+        c.execute("INSERT INTO point_logs (user_id, delta, reason, created_at) VALUES (?,?,?,?)",
+                  (user_id, delta, reason, _now()))
+        return balance
 
     def checkin(self, user_id: int) -> dict:
         from . import economy
-        today = time.strftime("%Y-%m-%d")
         with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
+            today = time.strftime("%Y-%m-%d")
             u = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
             if not u:
                 raise StoreError("没有这个用户。")
             if (u["last_checkin_day"] or "") == today:
                 raise StoreError("今天已经签过到了，明天再来。")
             gain = economy.CHECKIN_BASE
-            c.execute("UPDATE users SET points=points+?, last_checkin_day=? WHERE id=?",
-                      (gain, today, user_id))
-            c.execute("INSERT INTO point_logs (user_id, delta, reason, created_at) VALUES (?,?,?,?)",
-                      (user_id, gain, "每日签到", _now()))
-            new_points = c.execute("SELECT points FROM users WHERE id=?", (user_id,)).fetchone()[0]
-        return {"gained": gain, "points": int(new_points),
+            new_points = self._change_points(c, user_id, gain, "每日签到")
+            c.execute("UPDATE users SET last_checkin_day=? WHERE id=?", (today, user_id))
+        return {"gained": gain, "points": new_points,
                 "sponsor": int(u["sponsor_since"] or 0) > 0}
 
     def get_wallet(self, user_id: int) -> dict:
@@ -1371,29 +1496,35 @@ class Store:
                 "author_level": economy.author_level(int(u.get("author_exp") or 0)),
                 "author_level_name": economy.author_level_name(int(u.get("author_exp") or 0)),
                 "max_price": (max(economy.max_price_for(int(u.get("author_exp") or 0)), 100)
-                              if int(u.get("level") or 5) <= 2
+                              if is_admin(u)
                               else economy.max_price_for(int(u.get("author_exp") or 0))),
                 "checked_in_today": (u.get("last_checkin_day") or "") == time.strftime("%Y-%m-%d")}
 
     def recompute_author_exp(self, user_id: int | None = None,
                              blueprint_id: int | None = None) -> int:
         """作者经验 = 当前订阅量×15 + 各星级评分加权（5★+60、4★+30、3★+8、2★-20、1★-60）。"""
-        from . import economy
         with self.conn() as c:
-            if user_id is None and blueprint_id is not None:
-                r = c.execute("SELECT author_id FROM blueprints WHERE id=?", (blueprint_id,)).fetchone()
-                user_id = int(r[0]) if r and r[0] else None
-            if not user_id:
-                return 0
-            subs = c.execute(
-                "SELECT COUNT(*) FROM subscriptions s JOIN blueprints b"
-                " ON b.id=s.blueprint_id WHERE b.author_id=?", (user_id,)).fetchone()[0]
-            stars = {int(r[0]): int(r[1]) for r in c.execute(
-                "SELECT r.stars, COUNT(*) FROM ratings r JOIN blueprints b"
-                " ON b.id=r.blueprint_id WHERE b.author_id=? GROUP BY r.stars",
-                (user_id,)).fetchall()}
-            exp = economy.author_experience(int(subs), stars)
-            c.execute("UPDATE users SET author_exp=? WHERE id=?", (exp, user_id))
+            c.execute("BEGIN IMMEDIATE")
+            return self._update_author_exp(c, user_id, blueprint_id)
+
+    @staticmethod
+    def _update_author_exp(c, user_id: int | None = None, blueprint_id: int | None = None) -> int:
+        """与订阅、积分或评分共用写事务，避免更新经验失败却已扣款。"""
+        from . import economy
+        if user_id is None and blueprint_id is not None:
+            r = c.execute("SELECT author_id FROM blueprints WHERE id=?", (blueprint_id,)).fetchone()
+            user_id = int(r[0]) if r and r[0] else None
+        if not user_id:
+            return 0
+        subs = c.execute(
+            "SELECT COUNT(*) FROM subscriptions s JOIN blueprints b"
+            " ON b.id=s.blueprint_id WHERE b.author_id=?", (user_id,)).fetchone()[0]
+        stars = {int(r[0]): int(r[1]) for r in c.execute(
+            "SELECT r.stars, COUNT(*) FROM ratings r JOIN blueprints b"
+            " ON b.id=r.blueprint_id WHERE b.author_id=? GROUP BY r.stars",
+            (user_id,)).fetchall()}
+        exp = economy.author_experience(int(subs), stars)
+        c.execute("UPDATE users SET author_exp=? WHERE id=?", (exp, user_id))
         return exp
 
     def recompute_all_author_exp(self) -> None:
@@ -1427,6 +1558,7 @@ class Store:
 
     def buy_shop_item(self, user_id: int, code: str) -> dict:
         with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
             it = c.execute("SELECT * FROM shop_items WHERE code=?", (code,)).fetchone()
             if not it:
                 raise StoreError("没有这个商品。")
@@ -1436,26 +1568,24 @@ class Store:
             u = c.execute("SELECT points FROM users WHERE id=?", (user_id,)).fetchone()
             if not u:
                 raise StoreError("没有这个用户。")
-            if int(u["points"]) < int(it["price"]):
+            if type(it["price"]) is not int or it["price"] < 0 or type(u["points"]) is not int:
+                raise StoreError("商品价格或积分数据异常，未结算。")
+            if it["price"] and u["points"] < it["price"]:
                 raise StoreError("积分不够。")
-            c.execute("UPDATE users SET points=points-? WHERE id=?", (it["price"], user_id))
+            balance = self._change_points(c, user_id, -it["price"], f"买装扮 {it['name']}")
             c.execute("INSERT INTO user_items (user_id, code, acquired_at) VALUES (?,?,?)",
                       (user_id, code, _now()))
-            c.execute("INSERT INTO point_logs (user_id, delta, reason, created_at) VALUES (?,?,?,?)",
-                      (user_id, -int(it["price"]), f"买装扮 {it['name']}", _now()))
-        return {"code": code, "points": self.get_wallet(user_id)["points"]}
+        return {"code": code, "points": balance}
 
     def equip_item(self, user_id: int, code: str | None = None,
                    kind: str | None = None) -> dict:
-        import json as _json
+        from . import economy
         with self.conn() as c:
+            c.execute("BEGIN IMMEDIATE")
             u = c.execute("SELECT equipped FROM users WHERE id=?", (user_id,)).fetchone()
             if not u:
                 raise StoreError("没有这个用户。")
-            try:
-                eq = _json.loads(u["equipped"] or "{}")
-            except Exception:
-                eq = {}
+            eq = economy.equipped_of(dict(u))
             if code:
                 it = c.execute("SELECT kind FROM shop_items WHERE code=?", (code,)).fetchone()
                 if not it:
@@ -1467,46 +1597,56 @@ class Store:
             elif kind:
                 eq.pop(kind, None)
             c.execute("UPDATE users SET equipped=? WHERE id=?",
-                      (_json.dumps(eq, ensure_ascii=False), user_id))
+                      (json.dumps(eq, ensure_ascii=False), user_id))
         return eq
 
     def use_blueprint(self, user_id: int, blueprint_id: int) -> dict:
         """第一次要用这张蓝图：作者/管理员免，其他扣积分（作者也得积分）。"""
-        from . import economy
         with self.conn() as c:
-            u = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
-            b = c.execute("SELECT * FROM blueprints WHERE id=?", (blueprint_id,)).fetchone()
-            if not u or not b:
-                raise StoreError("没找到用户或蓝图。")
-            if int(u["level"] or 5) <= 2 or b["author_id"] == user_id or b["uploader_id"] == user_id:
-                return {"charged": 0, "reason": "owner_or_admin"}
-            if c.execute("SELECT 1 FROM blueprint_purchases WHERE user_id=? AND blueprint_id=?",
-                         (user_id, blueprint_id)).fetchone():
-                return {"charged": 0, "reason": "already"}
-            price = max(0, int(b["price"] if b["price"] is not None else 1))
-            if int(u["points"] or 0) < price:
-                raise StoreError(f"积分不够：这张要 {price} 积分，你还有 {int(u['points'] or 0)}。"
-                                 " 去「我的」签到赚积分。")
-            if price:
-                c.execute("UPDATE users SET points=points-? WHERE id=?", (price, user_id))
-                c.execute("INSERT INTO point_logs (user_id, delta, reason, created_at)"
-                          " VALUES (?,?,?,?)", (user_id, -price, f"使用蓝图 #{blueprint_id}", _now()))
-                if b["author_id"]:
-                    fee = price * economy.PLATFORM_CUT_PERCENT // 100
-                    share = price - fee
-                    c.execute("UPDATE users SET points=points+?, author_points=author_points+?"
-                              " WHERE id=?", (share, share, b["author_id"]))
+            c.execute("BEGIN IMMEDIATE")
+            return self._charge_blueprint(c, user_id, blueprint_id)
+
+    @staticmethod
+    def _charge_blueprint(c, user_id: int, blueprint_id: int) -> dict:
+        # 与购买记录、积分变动和订阅共用一个事务，重复请求只结算一次。
+        from . import economy
+        u = c.execute("SELECT * FROM users WHERE id=?", (user_id,)).fetchone()
+        b = c.execute("SELECT * FROM blueprints WHERE id=?", (blueprint_id,)).fetchone()
+        if not u or not b:
+            raise StoreError("没找到用户或蓝图。")
+        if level_of(dict(u)) == 6:
+            raise StoreError("游客账号不能使用蓝图。")
+        admin = is_admin(dict(u))
+        # 读取原件期间可能下架，必须在结算事务内再次校验。
+        if b["status"] != "published" and not admin:
+            raise StoreError("这张蓝图已经下架了。")
+        if admin or b["author_id"] == user_id or b["uploader_id"] == user_id:
+            return {"charged": 0, "reason": "owner_or_admin"}
+        if c.execute("SELECT 1 FROM blueprint_purchases WHERE user_id=? AND blueprint_id=?",
+                     (user_id, blueprint_id)).fetchone():
+            return {"charged": 0, "reason": "already"}
+        price = b["price"] if b["price"] is not None else 1
+        balance = u["points"]
+        if type(price) is not int or price < 0 or type(balance) is not int:
+            raise StoreError("蓝图价格或积分数据异常，未结算。")
+        if price and balance < price:
+            raise InsufficientPoints(f"积分不够：这张要 {price} 积分，你还有 {balance}。"
+                             " 去「我的」签到赚积分。")
+        if price:
+            balance = Store._change_points(c, user_id, -price, f"使用蓝图 #{blueprint_id}")
+            if b["author_id"]:
+                fee = price * economy.PLATFORM_CUT_PERCENT // 100
+                share = price - fee
+                Store._change_points(c, b["author_id"], share,
+                                     f"蓝图被使用 #{blueprint_id}（扣平台5%）", earned=True)
+                if fee:
                     c.execute("INSERT INTO point_logs (user_id, delta, reason, created_at)"
                               " VALUES (?,?,?,?)",
-                              (b["author_id"], share, f"蓝图被使用 #{blueprint_id}（扣平台5%）", _now()))
-                    if fee:
-                        c.execute("INSERT INTO point_logs (user_id, delta, reason, created_at)"
-                                  " VALUES (?,?,?,?)",
-                                  (0, fee, f"平台抽成5% #{blueprint_id}", _now()))
-            c.execute("INSERT OR IGNORE INTO blueprint_purchases"
-                      " (user_id, blueprint_id, price, created_at) VALUES (?,?,?,?)",
-                      (user_id, blueprint_id, price, _now()))
-        return {"charged": price, "reason": "paid", "points": max(0, int(u["points"]) - price)}
+                              (0, fee, f"平台抽成5% #{blueprint_id}", _now()))
+        c.execute("INSERT INTO blueprint_purchases"
+                  " (user_id, blueprint_id, price, created_at) VALUES (?,?,?,?)",
+                  (user_id, blueprint_id, price, _now()))
+        return {"charged": price, "reason": "paid", "points": balance}
 
     def set_sponsor(self, user_id: int, on: bool) -> dict:
         """管理员手动设/取消「星冕赞助者」荣誉称号（没有会员权益）。"""
@@ -1521,7 +1661,7 @@ class Store:
         return self.get_user(user_id) or {}
 
     def list_sponsors(self, q: str = "") -> list[dict]:
-        sql = "SELECT * FROM users WHERE sponsor_since>0"
+        sql = f"SELECT {_PROFILE_COLUMNS} FROM users u WHERE sponsor_since>0"
         args: list[Any] = []
         if q:
             like = f"%{q}%"
@@ -1550,14 +1690,37 @@ class Store:
 
     def add_blueprint_version(self, old_id: int, new_id: int, actor_id: int) -> None:
         with self.conn() as c:
-            c.execute("INSERT OR IGNORE INTO blueprint_versions"
-                      " (old_blueprint_id, new_blueprint_id, created_by, created_at)"
-                      " VALUES (?,?,?,?)", (old_id, new_id, actor_id, _now()))
+            c.execute("BEGIN IMMEDIATE")
+            self._link_version(c, old_id, new_id, actor_id)
+
+    @staticmethod
+    def _link_version(c, old_id: int, new_id: int, actor_id: int) -> None:
+        """发布和反馈共用校验。只关联可管理的蓝图，禁止把新版指回旧版。"""
+        actor = c.execute("SELECT id, level FROM users WHERE id=?", (actor_id,)).fetchone()
+        rows = c.execute("SELECT id, author_id, uploader_id, status FROM blueprints WHERE id IN (?, ?)",
+                         (old_id, new_id)).fetchall()
+        if len(rows) != 2:
+            raise StoreError("新旧蓝图必须存在且不能是同一张。")
+        if not actor or not all(can_edit_blueprint(dict(actor), dict(row)) for row in rows):
+            raise StoreError("只能关联自己有权编辑的蓝图。")
+        if any(row["id"] == new_id and row["status"] != "published" for row in rows):
+            raise StoreError("新版本已下架，请选择已发布的蓝图。")
+        if c.execute(
+            "WITH RECURSIVE versions(id) AS (SELECT ? UNION"
+            " SELECT v.new_blueprint_id FROM blueprint_versions v"
+            " JOIN versions ON v.old_blueprint_id=versions.id)"
+            " SELECT 1 FROM versions WHERE id=? LIMIT 1", (new_id, old_id)).fetchone():
+            raise StoreError("新旧版本之间不能循环关联。")
+        c.execute("INSERT OR IGNORE INTO blueprint_versions"
+                  " (old_blueprint_id, new_blueprint_id, created_by, created_at)"
+                  " VALUES (?,?,?,?)", (old_id, new_id, actor_id, _now()))
 
     def latest_version(self, blueprint_id: int) -> int | None:
         with self.conn() as c:
-            r = c.execute("SELECT new_blueprint_id FROM blueprint_versions"
-                          " WHERE old_blueprint_id=? ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            r = c.execute("SELECT v.new_blueprint_id FROM blueprint_versions v"
+                          " JOIN blueprints b ON b.id=v.new_blueprint_id"
+                          " WHERE v.old_blueprint_id=? AND b.status='published'"
+                          " ORDER BY v.created_at DESC, v.rowid DESC LIMIT 1",
                           (blueprint_id,)).fetchone()
         return int(r[0]) if r else None
 
@@ -1565,7 +1728,9 @@ class Store:
         if int(follower_id) == int(followed_id):
             raise StoreError("不能关注自己。")
         with self.conn() as c:
-            if not c.execute("SELECT 1 FROM users WHERE id=?", (followed_id,)).fetchone():
+            c.execute("BEGIN IMMEDIATE")
+            if c.execute("SELECT COUNT(*) FROM users WHERE id IN (?,?)",
+                         (follower_id, followed_id)).fetchone()[0] != 2:
                 raise StoreError("没有这个用户。")
             cur = c.execute("SELECT 1 FROM follows WHERE follower_id=? AND followed_id=?",
                             (follower_id, followed_id)).fetchone()
@@ -1596,14 +1761,14 @@ class Store:
     def list_following(self, user_id: int) -> list[dict]:
         with self.conn() as c:
             return [dict(r) for r in c.execute(
-                "SELECT u.* FROM follows f JOIN users u ON u.id=f.followed_id"
+                f"SELECT {_PROFILE_COLUMNS} FROM follows f JOIN users u ON u.id=f.followed_id"
                 " WHERE f.follower_id=? ORDER BY f.created_at DESC, u.id",
                 (user_id,)).fetchall()]
 
     def list_followers(self, user_id: int) -> list[dict]:
         with self.conn() as c:
             return [dict(r) for r in c.execute(
-                "SELECT u.* FROM follows f JOIN users u ON u.id=f.follower_id"
+                f"SELECT {_PROFILE_COLUMNS} FROM follows f JOIN users u ON u.id=f.follower_id"
                 " WHERE f.followed_id=? ORDER BY f.created_at DESC, u.id",
                 (user_id,)).fetchall()]
 
@@ -1613,10 +1778,10 @@ class Store:
                           (user_id,)).fetchone()[0]
             uses = c.execute(
                 "SELECT COUNT(*) FROM usage u JOIN blueprints b ON b.id=u.blueprint_id"
-                " WHERE b.author_id=?", (user_id,)).fetchone()[0]
+                " WHERE b.author_id=? AND b.status='published'", (user_id,)).fetchone()[0]
             r = c.execute(
                 "SELECT AVG(x.stars), COUNT(*) FROM ratings x JOIN blueprints b ON b.id=x.blueprint_id"
-                " WHERE b.author_id=?", (user_id,)).fetchone()
+                " WHERE b.author_id=? AND b.status='published'", (user_id,)).fetchone()
             bp_titles = c.execute(
                 "SELECT title FROM blueprints WHERE author_id=? AND status='published'"
                 " ORDER BY created_at DESC LIMIT 6", (user_id,)).fetchall()

@@ -7,7 +7,9 @@
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
+import math
 import mimetypes
 import re
 import secrets
@@ -19,7 +21,7 @@ from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from . import __version__, auth, economy, paths, permissions, sync
+from . import __version__, auth, economy, paths, permissions, personal, rates, sync
 from .authors import expire_unclaimed_authors
 from .bpcheck import (
     BlueprintTextError,
@@ -27,16 +29,16 @@ from .bpcheck import (
     inspect_dyson_text,
     inspect_mecha_bytes,
 )
-from .config import DEFAULT_PORT, load_local_config, save_local_config
-from .kinds import KINDS, KIND_EXT, kind_label, upload_path
+from .config import DEFAULT_PORT, load_local_config
+from .kinds import KINDS, KIND_EXT
+from .originals import ensure_original, read_original
 from .migrate import (
     MigrationError,
     load_undo_record,
-    migrate_blueprint_dir,
-    save_undo_record,
+    migrate_with_undo,
     undo_last_migration,
 )
-from .store import Store, StoreError
+from .store import InsufficientPoints, Store, StoreError, VersionConflict
 from .tagging import DEFAULT_TAG_VIEWS, infer_final_product
 
 WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -61,7 +63,7 @@ def public_user(u: dict | None) -> dict | None:
     return {"id": u["id"], "username": u["username"],
             "display_name": u.get("display_name") or u["username"],
             "role": "admin" if lvl <= 2 else "member",
-            "can_upload": bool(u.get("can_upload")) or lvl <= 2 or bool(u.get("is_author")),
+            "can_upload": _can_upload(u),
             "level": lvl,
             "is_author": bool(u.get("is_author")),
             "avatar": u.get("avatar") or "",
@@ -79,26 +81,76 @@ def public_user(u: dict | None) -> dict | None:
             "created_at": u.get("created_at")}
 
 
+def _profile_user(u: dict) -> dict:
+    """公开主页、关注名单和赞助者名单不需要钱包数据。"""
+    profile = public_user(u)
+    for key in ("points", "author_points", "max_price"):
+        profile.pop(key, None)
+    return profile
+
+
+def _image_data(value: str, max_length: int) -> None:
+    """只接受与声明格式相符的栅格图片，避免将其他内容交给桌面图片加载器。"""
+    header, _, encoded = value.partition(",")
+    if len(value) > max_length:
+        raise ApiError(400, "图片太大，请压缩后重试。")
+    try:
+        image = base64.b64decode(encoded, validate=True)
+    except ValueError as exc:
+        raise ApiError(400, "图片内容读不出来。") from exc
+    valid = {
+        "png": image.startswith(b"\x89PNG\r\n\x1a\n"),
+        "jpeg": image.startswith(b"\xff\xd8\xff"),
+        "jpg": image.startswith(b"\xff\xd8\xff"),
+        "gif": image.startswith((b"GIF87a", b"GIF89a")),
+        "webp": image.startswith(b"RIFF") and image[8:12] == b"WEBP",
+    }
+    if not any(header.lower() == f"data:image/{fmt};base64" and ok for fmt, ok in valid.items()):
+        raise ApiError(400, "请选择有效的 PNG、JPG、GIF 或 WebP 图片。")
+
+
+def _integer(value, message: str) -> int:
+    # 兼容旧客户端传来的十进制字符串，拒绝布尔值、小数截断和超出 SQLite 范围的数。
+    if isinstance(value, str) and re.fullmatch(r"[+-]?[0-9]{1,19}", value.strip()):
+        value = int(value)
+    if type(value) is not int or not -(2**63) <= value < 2**63:
+        raise ApiError(400, message)
+    return value
+
+
+def _flag(value) -> bool:
+    if type(value) is bool or (type(value) is int and value in (0, 1)):
+        return bool(value)
+    raise ApiError(400, "开关值应为 true 或 false。")
+
+
+def _positive_rate(value, label: str) -> float:
+    try:
+        rate = float(value)
+    except (OverflowError, TypeError, ValueError) as exc:
+        raise ApiError(400, f"{label}要填数字。") from exc
+    if isinstance(value, bool) or not math.isfinite(rate) or rate <= 0:
+        raise ApiError(400, f"{label}要大于 0。")
+    return rate
+
+
 def _clean_inputs(raw) -> list[dict]:
     """工厂蓝图的输入物料：[{product, per_minute}, ...]；空行丢掉，数值必须 > 0。"""
     if raw in (None, ""):
         return []
     if not isinstance(raw, list):
         raise ApiError(400, "输入物料要是一个列表。")
+    if len(raw) > rates.MAX_RECIPE_ROWS:
+        raise ApiError(400, f"输入物料最多填 {rates.MAX_RECIPE_ROWS} 行。")
     out: list[dict] = []
     seen: set[str] = set()
-    for x in raw[:30]:
+    for x in raw:
         if not isinstance(x, dict):
             continue
         name = str(x.get("product") or "").strip()[:30]
         if not name or name in seen:
             continue
-        try:
-            pm = float(x.get("per_minute") or 0)
-        except (TypeError, ValueError):
-            raise ApiError(400, "输入数量要填数字。")
-        if pm <= 0 or pm != pm or pm == float("inf"):
-            raise ApiError(400, "输入数量要大于 0。")
+        pm = _positive_rate(x.get("per_minute"), "输入数量")
         seen.add(name)
         out.append({"product": name, "per_minute": pm})
     return out
@@ -110,20 +162,17 @@ def _clean_outputs(raw) -> list[dict]:
         raise ApiError(400, "请至少填一个产出物品。")
     if not isinstance(raw, list):
         raise ApiError(400, "产出物品要是一个列表。")
+    if len(raw) > rates.MAX_RECIPE_ROWS:
+        raise ApiError(400, f"产出物品最多填 {rates.MAX_RECIPE_ROWS} 行。")
     out: list[dict] = []
     seen: set[str] = set()
-    for x in raw[:30]:
+    for x in raw:
         if not isinstance(x, dict):
             continue
         name = str(x.get("product") or "").strip()[:30]
         if not name or name in seen:
             continue
-        try:
-            pm = float(x.get("per_minute") or 0)
-        except (TypeError, ValueError):
-            raise ApiError(400, "产出速度要填数字。")
-        if pm <= 0 or pm != pm or pm == float("inf"):
-            raise ApiError(400, "产出速度要大于 0。")
+        pm = _positive_rate(x.get("per_minute"), "产出速度")
         seen.add(name)
         out.append({"product": name, "per_minute": pm})
     if not out:
@@ -132,21 +181,12 @@ def _clean_outputs(raw) -> list[dict]:
 
 
 def _can_upload(u: dict | None) -> bool:
-    return bool(u) and (permissions.is_admin(u) or bool(u.get("can_upload"))
+    return bool(u) and permissions.level_of(u) != 6 and (permissions.is_admin(u) or bool(u.get("can_upload"))
                         or bool(u.get("is_author")))
 
 
 def _is_admin(u: dict | None) -> bool:
     return permissions.is_admin(u)
-
-
-def _owns_blueprint(u: dict, bp: dict) -> bool:
-    if _is_admin(u):
-        return True
-    if bp.get("author_id") == u.get("id") or bp.get("uploader_id") == u.get("id"):
-        return True
-    dn = (u.get("display_name") or "").strip()
-    return bool(dn) and dn in (bp.get("author_name") or "")
 
 
 class App:
@@ -187,8 +227,8 @@ class App:
         self.web_enabled = bool(web_enabled)
         self.sync_interval = sync_interval
         self._stop = threading.Event()
+        self._auto_sync_lock = threading.Lock()
         self._thread: threading.Thread | None = None
-        self._last_sync: dict = {}
 
     # ----- background sync -----
 
@@ -201,14 +241,10 @@ class App:
     def _sync_loop(self) -> None:
         while not self._stop.wait(self.sync_interval):
             try:
-                uid = self.store.get_setting("active_user_id")
-                if not uid:
-                    continue
-                user = self.store.get_user(int(uid))
-                if not user:
-                    continue
-                report = sync.sync_subscriptions(self.store, user["id"], data_dir=self.data_dir)
-                self._last_sync = report
+                with self._auto_sync_lock:
+                    uid = self.store.active_sync_user_id()
+                    if uid is not None:
+                        sync.sync_subscriptions(self.store, uid, data_dir=self.data_dir)
             except Exception:
                 self.log_error("auto sync failed")
 
@@ -249,6 +285,8 @@ def _new_invite_code(store: Store) -> str:
 def _require_user(req: dict) -> dict:
     if not req["user"]:
         raise ApiError(401, "先登录。")
+    if permissions.level_of(req["user"]) == 6:
+        raise ApiError(403, "游客只能浏览。")
     return req["user"]
 
 
@@ -264,9 +302,12 @@ def _int_arg(args: dict, name: str, default=None):
     if raw is None:
         return default
     try:
-        return int(raw)
+        value = int(raw)
     except (TypeError, ValueError):
         return default
+    if not -(2**63) <= value < 2**63:
+        raise ApiError(400, "数值超出范围。")
+    return value
 
 
 # --------------------------------------------------------------------------- #
@@ -278,19 +319,21 @@ def api_register(app: App, req: dict):
     b = req["body"]
     username = str(b.get("username", "")).strip()
     display = str(b.get("display_name", "")).strip() or username
-    password = str(b.get("password", ""))
+    password = b.get("password", "")
+    if not isinstance(password, str):
+        raise ApiError(400, "密码须为文本。")
     if not USERNAME_RE.match(username):
         raise ApiError(400, "用户名要 2~24 个字，只能用中文、字母、数字、_ 和 -。")
     if len(password) < 6:
         raise ApiError(400, "密码至少 6 位。")
     if len(display) > 24:
         raise ApiError(400, "显示名太长了（最多 24 个字）。")
+    if not app.store.count_users():
+        raise ApiError(409, "请先完成管理员初始化。")
     # 注册不需要邀请码；上传资格要另外填管理员发的上传邀请码。
-    uid = app.store.create_user(username, auth.hash_password(password), display,
-                                initial_password=password)
+    uid = app.store.create_user(username, auth.hash_password(password), display)
     token = auth.new_session_token()
-    app.store.create_session(uid, token)
-    app.store.set_setting("active_user_id", str(uid))
+    app.store.create_session(uid, token, login=True, activate=app.local_enabled)
     app.store.audit(uid, "register", "open registration")
     return {"user": public_user(app.store.get_user(uid)), "token": token}
 
@@ -299,14 +342,18 @@ def api_register(app: App, req: dict):
 def api_login(app: App, req: dict):
     b = req["body"]
     username = str(b.get("username", "")).strip()
-    password = str(b.get("password", ""))
+    password = b.get("password", "")
+    if not isinstance(password, str):
+        raise ApiError(400, "密码须为文本。")
     u = app.store.get_user_by_username(username)
     if not u or not auth.verify_password(password, u["password_hash"]):
         raise ApiError(401, "用户名或密码不对。")
     token = auth.new_session_token()
-    app.store.create_session(u["id"], token)
-    app.store.touch_login(u["id"])
-    app.store.set_setting("active_user_id", str(u["id"]))
+    try:
+        app.store.create_session(u["id"], token, expected_password_hash=u["password_hash"],
+                                 login=True, activate=app.local_enabled and permissions.level_of(u) != 6)
+    except StoreError as exc:
+        raise ApiError(401, "账号已变化，请重新登录。") from exc
     return {"user": public_user(u), "token": token}
 
 
@@ -318,16 +365,20 @@ def api_setup(app: App, req: dict):
     b = req["body"]
     username = str(b.get("username", "")).strip()
     display = str(b.get("display_name", "")).strip() or username
-    password = str(b.get("password", ""))
+    password = b.get("password", "")
+    if not isinstance(password, str):
+        raise ApiError(400, "密码须为文本。")
     if not USERNAME_RE.match(username):
         raise ApiError(400, "用户名要 2~24 个字，只能用中文、字母、数字、_ 和 -。")
     if len(password) < 6:
         raise ApiError(400, "密码至少 6 位。")
-    uid = app.store.create_user(username, auth.hash_password(password), display[:24],
-                                role="admin", level=1, initial_password=password)
+    try:
+        uid = app.store.create_user(username, auth.hash_password(password), display[:24],
+                                    role="admin", level=1, require_empty=True)
+    except StoreError as exc:
+        raise ApiError(400, str(exc)) from exc
     token = auth.new_session_token()
-    app.store.create_session(uid, token)
-    app.store.set_setting("active_user_id", str(uid))
+    app.store.create_session(uid, token, login=True, activate=app.local_enabled)
     app.store.audit(uid, "setup", "first admin")
     return {"user": public_user(app.store.get_user(uid)), "token": token}
 
@@ -335,7 +386,9 @@ def api_setup(app: App, req: dict):
 @route("POST", r"/api/logout")
 def api_logout(app: App, req: dict):
     if req["token"]:
-        app.store.delete_session(req["token"])
+        # 等本轮写入完成，再登出，避免已选中该账号的后台任务在登出后继续写入。
+        with app._auto_sync_lock:
+            app.store.delete_session(req["token"])
     return {"ok": True}
 
 
@@ -372,7 +425,7 @@ def api_account_profile(app: App, req: dict):
         fields["bilibili_uid"] = buid
     if fields:
         app.store.update_user(u["id"], **fields)
-    app.store.audit(u["id"], "profile", json.dumps(fields, ensure_ascii=False)[:300])
+    app.store.audit(u["id"], "profile", ",".join(fields))
     return {"user": public_user(app.store.get_user(u["id"]))}
 
 
@@ -380,20 +433,8 @@ def api_account_profile(app: App, req: dict):
 def api_account_avatar(app: App, req: dict):
     u = _require_user(req)
     avatar = str(req["body"].get("avatar") or "").strip()
-    if avatar in ("default:1", "default:2", "default:3"):
-        pass
-    elif avatar.startswith("data:image/") and ";base64," in avatar:
-        if len(avatar) > 1024 * 1024:
-            raise ApiError(400, "头像太大了（压到 1MB 以内）。")
-        try:
-            head = base64.b64decode(avatar.split(",", 1)[1][:80])
-        except Exception as exc:
-            raise ApiError(400, "头像图片读不出来。") from exc
-        if not (head.startswith(b"\x89PNG") or head.startswith(b"\xff\xd8\xff")
-                or head.startswith(b"GIF8") or head.startswith(b"RIFF")):
-            raise ApiError(400, "头像得是 PNG / JPG / GIF / WebP。")
-    else:
-        raise ApiError(400, "头像要是默认三选一，或者上传图片。")
+    if avatar not in ("default:1", "default:2", "default:3"):
+        _image_data(avatar, 1024 * 1024)
     app.store.update_user(u["id"], avatar=avatar)
     app.store.audit(u["id"], "avatar", "default" if avatar.startswith("default:") else "upload")
     return {"user": public_user(app.store.get_user(u["id"]))}
@@ -431,8 +472,8 @@ def api_update_check(app: App, req: dict):
     from .updates import check_for_update
     try:
         return check_for_update(app.store)
-    except Exception as exc:
-        raise ApiError(400, "检查更新失败：" + str(exc)) from exc
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ApiError(400, "检查更新失败，请检查网络和更新源配置。") from exc
 
 
 @route("POST", r"/api/checkin")
@@ -449,7 +490,7 @@ def api_checkin(app: App, req: dict):
 @route("GET", r"/api/sponsors")
 def api_sponsors(app: App, req: dict):
     q = (req["args"].get("q") or [""])[0]
-    rows = [public_user(x) for x in app.store.list_sponsors(q)]
+    rows = [_profile_user(x) for x in app.store.list_sponsors(q)]
     return {"sponsors": rows, "total": len(rows)}
 
 
@@ -485,17 +526,22 @@ def api_shop_equip(app: App, req: dict):
 def api_account_password(app: App, req: dict):
     u = _require_user(req)
     b = req["body"]
-    old = str(b.get("old_password", ""))
-    new = str(b.get("new_password", ""))
+    old = b.get("old_password", "")
+    new = b.get("new_password", "")
+    if not isinstance(old, str) or not isinstance(new, str):
+        raise ApiError(400, "密码须为文本。")
     cur = app.store.get_user(u["id"])
-    if not auth.verify_password(old, cur["password_hash"]):
+    if not cur or not auth.verify_password(old, cur["password_hash"]):
         raise ApiError(400, "原密码不对。")
     if len(new) < 6:
         raise ApiError(400, "新密码至少 6 位。")
     if new == old:
         raise ApiError(400, "新密码不能和原密码一样。")
-    app.store.set_password_hash(u["id"], auth.hash_password(new), plain_password=new)
-    app.store.delete_other_sessions(u["id"], keep_token=req.get("token") or "")
+    try:
+        app.store.set_password_hash(u["id"], auth.hash_password(new), keep_token=req.get("token") or "",
+                                    expected_password_hash=cur["password_hash"])
+    except StoreError as exc:
+        raise ApiError(409, str(exc)) from exc
     app.store.audit(u["id"], "password", "changed")
     return {"ok": True}
 
@@ -509,7 +555,7 @@ def api_claim_upload_invite(app: App, req: dict):
         app.store.claim_upload_invite(u["id"], code)
     except StoreError as exc:
         raise ApiError(400, str(exc))
-    app.store.audit(u["id"], "claim_upload_invite", code)
+    app.store.audit(u["id"], "claim_upload_invite", "used")
     return {"user": public_user(app.store.get_user(u["id"]))}
 
 
@@ -546,7 +592,9 @@ def api_blueprints(app: App, req: dict):
     )
     result["stats"] = app.store.stats()
     result["categories"] = app.store.categories()
-    pv = app.store.get_previews([x["id"] for x in result["items"]])
+    # 表格等纯文本列表可跳过预览图读取，默认保留广场和旧客户端的响应。
+    with_previews = (args.get("previews") or ["1"])[0] != "0"
+    pv = app.store.get_previews([x["id"] for x in result["items"]]) if with_previews else {}
     for it in result["items"]:
         it["preview"] = pv.get(it["id"], "")
     return result
@@ -589,13 +637,77 @@ def api_blueprint_detail(app: App, req: dict, id: str):
     bp = app.store.get_blueprint(int(id), viewer)
     if not bp:
         raise ApiError(404, "没有这张蓝图。")
-    if bp["status"] != "published":
-        allowed = req["user"] and (_is_admin(req["user"]) or req["user"]["id"] == bp["uploader_id"])
-        if not allowed:
-            raise ApiError(404, "这张蓝图已经下架了。")
+    if bp["status"] != "published" and not permissions.can_edit_blueprint(req["user"], bp):
+        raise ApiError(404, "这张蓝图已经下架了。")
     bp["preview"] = app.store.get_previews([bp["id"]]).get(bp["id"], "")
     bp["latest_version_id"] = app.store.latest_version(bp["id"])
+    if viewer:
+        bp.update(personal.detail_state(app.store, viewer, bp["id"]))
     return {"blueprint": bp}
+
+
+# 收藏和浏览记录仅供当前登录账号访问，读取详情、打开对比本身均无写入副作用。
+@route("GET", r"/api/me/(?P<collection>favorites|history)")
+def api_personal_list(app: App, req: dict, collection: str):
+    uid = _require_user(req)["id"]
+    args = req["args"]
+    return personal.list_personal(
+        app.store, uid, history=collection == "history", page=_int_arg(args, "page", 1),
+        page_size=_int_arg(args, "page_size", 20), q=(args.get("q") or [""])[0].strip(),
+        kind=(args.get("kind") or [""])[0])
+
+
+def _personal_id(value):
+    if type(value) is not int or not 0 < value < 2**63:
+        raise ApiError(400, "蓝图编号无效。")
+    return value
+
+
+@route("POST", r"/api/me/favorites")
+def api_favorite(app: App, req: dict):
+    uid = _require_user(req)["id"]
+    bid = _personal_id(req["body"].get("blueprint_id"))
+    on = req["body"].get("on")
+    if type(on) is not bool:
+        raise ApiError(400, "请指定是否收藏。")
+    saved = personal.favorite(app.store, uid, bid, on)
+    if on and not saved:
+        raise ApiError(404, "找不到可收藏的蓝图。")
+    return {"favorited": saved}
+
+
+@route("POST", r"/api/me/history/recording")
+def api_recording(app: App, req: dict):
+    uid = _require_user(req)["id"]
+    enabled = req["body"].get("enabled")
+    if type(enabled) is not bool:
+        raise ApiError(400, "请指定是否记录浏览。")
+    personal.set_recording(app.store, uid, enabled)
+    return {"history_enabled": enabled}
+
+
+@route("POST", r"/api/me/history")
+def api_record_visit(app: App, req: dict):
+    uid = _require_user(req)["id"]
+    # 桌面后台队列中的旧请求可能晚于账号切换。身份始终由会话决定。
+    if req["body"].get("expected_user_id", uid) != uid:
+        raise ApiError(409, "账号已切换，忽略原账号的浏览记录。")
+    bid = _personal_id(req["body"].get("blueprint_id"))
+    return {"recorded": personal.record_visit(app.store, uid, bid)}
+
+
+@route("DELETE", r"/api/me/history/(?P<id>[0-9]{1,19})")
+def api_history_remove(app: App, req: dict, id: str):
+    uid = _require_user(req)["id"]
+    return {"removed": personal.forget(app.store, uid, _personal_id(int(id)))}
+
+
+@route("DELETE", r"/api/me/history")
+def api_history_clear(app: App, req: dict):
+    uid = _require_user(req)["id"]
+    if req["body"].get("confirm") is not True:
+        raise ApiError(400, "请先确认清空本账号的浏览记录。")
+    return {"removed": personal.forget(app.store, uid)}
 
 
 @route("GET", r"/api/users/(?P<id>\d+)")
@@ -611,7 +723,7 @@ def api_user_profile(app: App, req: dict, id: str):
         it["preview"] = pv.get(it["id"], "")
     st = app.store.profile_stats(uid)
     st.update(app.store.follow_counts(uid))
-    return {"user": public_user(u), "stats": st,
+    return {"user": public_user(u) if uid == viewer else _profile_user(u), "stats": st,
             "is_following": app.store.is_following(viewer, uid) if viewer and viewer != uid else False,
             "blueprints": r["items"], "blueprint_total": r["total"]}
 
@@ -621,7 +733,7 @@ def api_user_follow(app: App, req: dict, id: str):
     u = _require_user(req)
     on = req["body"].get("on")
     try:
-        now = app.store.follow(u["id"], int(id), on if on is None else bool(on))
+        now = app.store.follow(u["id"], int(id), on if on is None else _flag(on))
     except StoreError as exc:
         raise ApiError(400, str(exc)) from exc
     app.store.audit(u["id"], "follow", f"{id} {now}")
@@ -633,14 +745,14 @@ def api_user_follow(app: App, req: dict, id: str):
 def api_user_following(app: App, req: dict, id: str):
     if not app.store.get_user(int(id)):
         raise ApiError(404, "没有这个用户。")
-    return {"users": [public_user(u) for u in app.store.list_following(int(id))]}
+    return {"users": [_profile_user(u) for u in app.store.list_following(int(id))]}
 
 
 @route("GET", r"/api/users/(?P<id>\d+)/followers")
 def api_user_followers(app: App, req: dict, id: str):
     if not app.store.get_user(int(id)):
         raise ApiError(404, "没有这个用户。")
-    return {"users": [public_user(u) for u in app.store.list_followers(int(id))]}
+    return {"users": [_profile_user(u) for u in app.store.list_followers(int(id))]}
 
 
 @route("POST", r"/api/blueprints/(?P<id>\d+)/preview")
@@ -649,12 +761,11 @@ def api_blueprint_preview(app: App, req: dict, id: str):
     bp = app.store.get_blueprint(int(id), u["id"])
     if not bp:
         raise ApiError(404, "没有这张蓝图。")
-    if not _owns_blueprint(u, bp):
+    if not permissions.can_edit_blueprint(u, bp):
         raise ApiError(403, "只有作者或上传者能改这张蓝图的预览图。")
     data = str(req["body"].get("preview") or "").strip()
     if data:
-        if not (data.startswith("data:image/") and ";base64," in data) or len(data) > 2_000_000:
-            raise ApiError(400, "预览图要是 1MB 以内的图片（PNG/JPG）。")
+        _image_data(data, 2_000_000)
     app.store.set_preview(int(id), data)
     app.store.audit(u["id"], "preview", str(id))
     return {"ok": True}
@@ -666,7 +777,7 @@ def api_my_blueprint_edit(app: App, req: dict, id: str):
     bp = app.store.get_blueprint(int(id), u["id"])
     if not bp:
         raise ApiError(404, "没有这张蓝图。")
-    if not _owns_blueprint(u, bp):
+    if not permissions.can_edit_blueprint(u, bp):
         raise ApiError(403, "只能改自己的蓝图。")
     b = req["body"]
     fields: dict = {}
@@ -680,10 +791,7 @@ def api_my_blueprint_edit(app: App, req: dict, id: str):
     if "tags" in b:
         fields["tags"] = str(b.get("tags") or "").strip()[:300]
     if "price" in b:
-        try:
-            price = int(b.get("price"))
-        except (TypeError, ValueError):
-            raise ApiError(400, "价格要是一个整数积分。")
+        price = _integer(b.get("price"), "价格要是一个整数积分。")
         author = app.store.get_user(int(bp.get("author_id") or u["id"])) if bp.get("author_id") else u
         cap = economy.max_price_for(int((author or u).get("author_exp") or 0))
         if _is_admin(u):
@@ -692,8 +800,9 @@ def api_my_blueprint_edit(app: App, req: dict, id: str):
             raise ApiError(400, f"作者等级当前最多能设 {cap} 积分。")
         fields["price"] = price
     edit_kind = bp.get("kind") or "factory"
-    tags_after = fields.get("tags", bp.get("tags") or "")
-    edit_nonman = "非制造型蓝图" in {t.strip() for t in tags_after.split(",")}
+    tags_after = (fields["tags"].replace("，", ",").split(",") if "tags" in fields
+                  else bp["tags_list"])
+    edit_nonman = "非制造型蓝图" in {t.strip() for t in tags_after}
     if edit_kind == "factory" and not edit_nonman:
         if "outputs" in b:
             outs = _clean_outputs(b.get("outputs"))
@@ -707,12 +816,7 @@ def api_my_blueprint_edit(app: App, req: dict, id: str):
                     raise ApiError(400, "请填写最终产物。")
                 fields["final_product"] = fprod[:30]
             if "per_minute" in b:
-                try:
-                    pm = float(b.get("per_minute") or 0)
-                except (TypeError, ValueError):
-                    raise ApiError(400, "每分钟产量要填数字。")
-                if pm <= 0:
-                    raise ApiError(400, "请填写每分钟产量（大于 0）。")
+                pm = _positive_rate(b.get("per_minute"), "每分钟产量")
                 fields["per_minute"] = pm
             if "final_product" in b or "per_minute" in b:
                 fpa = fields.get("final_product", bp.get("final_product") or "")
@@ -738,16 +842,13 @@ def api_blueprint_new_version(app: App, req: dict, id: str):
     old = app.store.get_blueprint(int(id), u["id"])
     if not old:
         raise ApiError(404, "没有这张蓝图。")
-    if not _owns_blueprint(u, old):
+    if not permissions.can_edit_blueprint(u, old):
         raise ApiError(403, "只有作者能上传新版本。")
+    new_id = _integer(req["body"].get("new_blueprint_id"), "要指定新版本蓝图。")
     try:
-        new_id = int(req["body"].get("new_blueprint_id"))
-    except (TypeError, ValueError):
-        raise ApiError(400, "要指定新版本蓝图。")
-    new = app.store.get_blueprint(new_id, u["id"])
-    if not new or new_id == int(id):
-        raise ApiError(400, "新版本蓝图不对。")
-    app.store.add_blueprint_version(int(id), new_id, u["id"])
+        app.store.add_blueprint_version(int(id), new_id, u["id"])
+    except StoreError as exc:
+        raise ApiError(400, str(exc)) from exc
     app.store.audit(u["id"], "blueprint_version", f"old={id} new={new_id}")
     return {"ok": True, "new_blueprint_id": new_id}
 
@@ -767,7 +868,7 @@ def api_upload(app: App, req: dict):
         if not isinstance(b64, str) or not b64.strip():
             raise ApiError(400, "机甲蓝图要传 .mecha 文件（不能贴蓝图码）。")
         try:
-            payload = base64.b64decode(b64)
+            payload = base64.b64decode(b64.strip(), validate=True)
         except Exception as exc:
             raise ApiError(400, "机甲蓝图文件内容读不出来。") from exc
         try:
@@ -781,7 +882,7 @@ def api_upload(app: App, req: dict):
         text = b.get("text")
         if not text and b.get("content_base64"):
             try:
-                text = base64.b64decode(b["content_base64"]).decode("utf-8-sig")
+                text = base64.b64decode(b["content_base64"].strip(), validate=True).decode("utf-8-sig")
             except Exception as exc:
                 raise ApiError(400, "蓝图文件读不出来（要 UTF-8 文本）。") from exc
         if not isinstance(text, str) or not text.strip():
@@ -800,7 +901,8 @@ def api_upload(app: App, req: dict):
     fp = meta["fingerprint"]
     existing = app.store.find_by_fingerprint(fp)
     if existing:
-        ex = app.store.get_blueprint(existing["id"], u["id"])
+        if existing["status"] != "published" and not permissions.can_edit_blueprint(u, existing):
+            raise ApiError(409, "已有相同蓝图，请联系管理员。")
         raise ApiError(409,
                        f"这张蓝图已经在库里了，作者是「{existing['author_name']}」。如果这图是你原创的，找管理员认领。",
                        {"duplicate": True, "blueprint_id": existing["id"],
@@ -812,10 +914,7 @@ def api_upload(app: App, req: dict):
     category = str(b.get("category") or "未分类").strip()[:20] or "未分类"
     tags = str(b.get("tags") or "").strip()[:200]
     author_name = (u.get("display_name") or u["username"]).strip()[:40] or "佚名"
-    try:
-        price = int(b.get("price", 1))
-    except (TypeError, ValueError):
-        raise ApiError(400, "价格要是一个整数积分。")
+    price = _integer(b.get("price", 1), "价格要是一个整数积分。")
     max_price = economy.max_price_for(int(u.get("author_exp") or 0))
     if permissions.is_admin(u):
         max_price = max(max_price, 100)
@@ -823,7 +922,7 @@ def api_upload(app: App, req: dict):
         raise ApiError(400, f"当前作者等级最多能把价格设成 {max_price} 积分。")
     inputs_json = "[]"
     outputs_json = "[]"
-    is_nonmanufacturing = "非制造型蓝图" in {t.strip() for t in tags.split(",")}
+    is_nonmanufacturing = "非制造型蓝图" in {t.strip() for t in tags.replace("，", ",").split(",")}
     if kind == "factory" and not is_nonmanufacturing:
         if "outputs" in b:
             outs = _clean_outputs(b.get("outputs"))
@@ -838,12 +937,7 @@ def api_upload(app: App, req: dict):
             final_product = (str(raw_product or "").strip()[:30]
                              or infer_final_product(title, desc, meta.get("long_desc") or "", kind))
             if "per_minute" in b:
-                try:
-                    per_minute = float(b.get("per_minute") or 0)
-                except (TypeError, ValueError):
-                    raise ApiError(400, "每分钟产量要填数字。")
-                if per_minute <= 0:
-                    raise ApiError(400, "请填写每分钟产量（大于 0）。")
+                per_minute = _positive_rate(b.get("per_minute"), "每分钟产量")
             else:
                 per_minute = 0.0
             if final_product and final_product != "未分类" and per_minute > 0:
@@ -869,17 +963,21 @@ def api_upload(app: App, req: dict):
         "price": price, "final_product": final_product, "per_minute": per_minute,
         "inputs_json": inputs_json, "outputs_json": outputs_json,
     }
-    target = upload_path(app.upload_dir, fp, kind)
-    tmp = target.with_name(target.name + ".tmp")
-    tmp.write_bytes(payload)
-    tmp.replace(target)
+    try:
+        ensure_original(app.upload_dir, fp, kind, payload)
+    except OSError as exc:
+        raise ApiError(500, "原件保存失败，请检查磁盘空间、权限和同名文件。") from exc
     try:
         bid = app.store.insert_blueprint(data)
     except StoreError:
         # 并发撞车：返回已经存在的那张
         ex = app.store.find_by_fingerprint(fp)
+        if not ex:
+            raise
+        if ex["status"] != "published" and not permissions.can_edit_blueprint(u, ex):
+            raise ApiError(409, "已有相同蓝图，请联系管理员。")
         raise ApiError(409, "这张蓝图已经在库里了。",
-                       {"duplicate": True, "blueprint_id": ex["id"] if ex else None})
+                       {"duplicate": True, "blueprint_id": ex["id"]})
     app.store.audit(u["id"], "upload", f"bp={bid} fp={fp}")
     return {"blueprint": app.store.get_blueprint(bid, u["id"])}
 
@@ -887,10 +985,7 @@ def api_upload(app: App, req: dict):
 @route("POST", r"/api/blueprints/(?P<id>\d+)/rating")
 def api_rate(app: App, req: dict, id: str):
     u = _require_user(req)
-    try:
-        stars = int(req["body"].get("stars"))
-    except (TypeError, ValueError):
-        raise ApiError(400, "星星要给 0~5 的整数。")
+    stars = _integer(req["body"].get("stars"), "星星要给 0~5 的整数。")
     try:
         bp = app.store.rate(u["id"], int(id), stars)
     except StoreError as exc:
@@ -908,6 +1003,13 @@ def api_rate_clear(app: App, req: dict, id: str):
     return {"blueprint": bp}
 
 
+def _read_original(app: App, bp: dict) -> bytes:
+    try:
+        return read_original(app.upload_dir, bp)
+    except OSError as exc:
+        raise ApiError(500, "蓝图原件无法读取或校验失败，请联系管理员。") from exc
+
+
 @route("POST", r"/api/blueprints/(?P<id>\d+)/subscribe")
 def api_subscribe(app: App, req: dict, id: str):
     u = _require_user(req)
@@ -916,27 +1018,34 @@ def api_subscribe(app: App, req: dict, id: str):
     on = req["body"].get("on")
     if on is None:
         on = not cur
-    if bool(on) and not cur:
-        try:
-            app.store.use_blueprint(u["id"], bid)
-        except StoreError as exc:
-            raise ApiError(402, str(exc)) from exc
+    else:
+        on = _flag(on)
+    if on and not cur:
+        bp = app.store.get_blueprint(bid, u["id"])
+        if not bp or bp["status"] != "published":
+            raise ApiError(400, "找不到可订阅的蓝图。")
+        _read_original(app, bp)
     try:
-        app.store.set_subscription(u["id"], bid, bool(on))
+        app.store.set_subscription(u["id"], bid, bool(on), charge=True)
+    except InsufficientPoints as exc:
+        raise ApiError(402, str(exc)) from exc
     except StoreError as exc:
         raise ApiError(400, str(exc))
-    out = {"blueprint": app.store.get_blueprint(bid, u["id"])}
+    out = {}
     if app.local_enabled:
         try:
             rep = sync.sync_subscriptions(app.store, u["id"], data_dir=app.data_dir)
-            app._last_sync = rep
             out["sync"] = {k: rep.get(k) for k in
                            ("installed", "unchanged", "total", "errors", "missing_source",
-                            "blueprint_dir", "removed")}
-            out["blueprint"] = app.store.get_blueprint(bid, u["id"])
+                            "blueprint_dir", "removed", "preserved")}
         except Exception as exc:
             app.log_error("sync after subscribe failed")
             out["sync_error"] = str(exc)
+    bp = app.store.get_blueprint(bid, u["id"])
+    # 允许退订已下架内容，但不能通过退订接口读到不可见详情。
+    if bp and bp["status"] != "published" and not permissions.can_edit_blueprint(u, bp):
+        bp = {"id": bid, "subscribed": False, "status": "hidden"}
+    out["blueprint"] = bp
     return out
 
 
@@ -944,10 +1053,7 @@ def api_subscribe(app: App, req: dict, id: str):
 def api_report_create(app: App, req: dict):
     u = _require_user(req)
     b = req["body"]
-    try:
-        bid = int(b.get("blueprint_id"))
-    except (TypeError, ValueError):
-        raise ApiError(400, "要举报哪张蓝图？")
+    bid = _integer(b.get("blueprint_id"), "要举报哪张蓝图？")
     reason = str(b.get("reason") or "").strip()
     if not reason:
         raise ApiError(400, "举报理由不能空。")
@@ -990,12 +1096,18 @@ def api_my_feedback(app: App, req: dict):
 @route("POST", r"/api/reports/(?P<id>\d+)/new-version")
 def api_report_new_version(app: App, req: dict, id: str):
     u = _require_user(req)
+    new_id = _integer(req["body"].get("new_blueprint_id"), "要指定新版本蓝图。")
+    # 旧客户端不传此字段。显式 null 表示创建草稿时还没有关联版本。
+    condition = {}
+    if "expected_new_blueprint_id" in req["body"]:
+        expected = req["body"]["expected_new_blueprint_id"]
+        if expected is not None and (type(expected) is not int or expected <= 0):
+            raise ApiError(400, "原关联版本应为正整数或空值。")
+        condition["expected_new_blueprint_id"] = expected
     try:
-        new_id = int(req["body"].get("new_blueprint_id"))
-    except (TypeError, ValueError):
-        raise ApiError(400, "要指定新版本蓝图。")
-    try:
-        rep = app.store.set_report_new_version(int(id), new_id, u)
+        rep = app.store.set_report_new_version(int(id), new_id, u, **condition)
+    except VersionConflict as exc:
+        raise ApiError(409, str(exc)) from exc
     except StoreError as exc:
         raise ApiError(400, str(exc)) from exc
     app.store.audit(u["id"], "report_new_version", f"report={id} new={new_id}")
@@ -1022,10 +1134,7 @@ def api_arbitration_list(app: App, req: dict):
 @route("POST", r"/api/arbitration/(?P<id>\d+)/vote")
 def api_arbitration_vote(app: App, req: dict, id: str):
     u = _require_user(req)
-    try:
-        vote = int(req["body"].get("vote"))
-    except (TypeError, ValueError):
-        raise ApiError(400, "vote 要是 1 或 -1。")
+    vote = _integer(req["body"].get("vote"), "vote 要是 1 或 -1。")
     try:
         case = app.store.vote_arbitration(int(id), u, vote, str(req["body"].get("comment") or ""))
     except StoreError as exc:
@@ -1053,15 +1162,14 @@ def api_download(app: App, req: dict, id: str):
         raise ApiError(404, "没有这张蓝图。")
     if bp["status"] != "published" and not _is_admin(req["user"]):
         raise ApiError(404, "这张蓝图已经下架了。")
+    data = _read_original(app, bp)
     try:
         app.store.use_blueprint(u["id"], int(id))
-    except StoreError as exc:
+    except InsufficientPoints as exc:
         raise ApiError(402, str(exc)) from exc
+    except StoreError as exc:
+        raise ApiError(404, str(exc)) from exc
     kind = bp.get("kind") or "factory"
-    f = upload_path(app.upload_dir, bp["fingerprint"], kind)
-    if not f.is_file():
-        raise ApiError(500, "蓝图文件不在服务器上，联系管理员。")
-    data = f.read_bytes()
     name = sync.safe_file_name(f"{bp['author_name']} - {bp['title']}", 90) + KIND_EXT.get(kind, ".txt")
     req["_raw_file"] = (data, name)
     return None
@@ -1117,19 +1225,19 @@ def api_admin_invite_create(app: App, req: dict):
     days = b.get("expires_days")
     expires_at = None
     if days:
-        try:
-            expires_at = int(time.time()) + int(days) * 86400
-        except (TypeError, ValueError):
-            raise ApiError(400, "有效期要写天数。")
+        days = _integer(days, "有效期要写天数。")
+        expires_at = int(time.time()) + days * 86400
+        if days < 0 or expires_at >= 2**63:
+            raise ApiError(400, "有效期天数超出范围。")
     code = _new_invite_code(app.store)
     app.store.create_invite(code, u["id"], note, expires_at)
-    app.store.audit(u["id"], "invite", code)
+    app.store.audit(u["id"], "invite", "created")
     return {"code": code, "note": note, "expires_at": expires_at}
 
 
 @route("DELETE", r"/api/admin/invites/(?P<code>[A-Za-z0-9\-]+)")
 def api_admin_invite_revoke(app: App, req: dict, code: str):
-    u = _require_admin(req)
+    _require_admin(req)
     ok = app.store.revoke_invite(code)
     if not ok:
         raise ApiError(400, "只能删没用过的邀请码。")
@@ -1148,7 +1256,9 @@ def api_admin_user_upload(app: App, req: dict, id: str):
     target = app.store.get_user(int(id))
     if not target:
         raise ApiError(404, "没有这个用户。")
-    on = bool(req["body"].get("can_upload"))
+    if not permissions.is_top(u) and permissions.is_top(target):
+        raise ApiError(403, "只有天尊本人能改最高权限账号。")
+    on = _flag(req["body"].get("can_upload"))
     app.store.set_upload_permission(int(id), on)
     app.store.audit(u["id"], "set_upload", f"uid={id} on={on}")
     return {"user": public_user(app.store.get_user(int(id)))}
@@ -1160,15 +1270,17 @@ def api_admin_user_create(app: App, req: dict):
     b = req["body"]
     username = str(b.get("username", "")).strip()
     display = str(b.get("display_name", "")).strip() or username
-    password = str(b.get("password", ""))
+    password = b.get("password", "")
+    if not isinstance(password, str):
+        raise ApiError(400, "密码须为文本。")
     if not USERNAME_RE.match(username):
         raise ApiError(400, "用户名要 2~24 个字，只能用中文、字母、数字、_ 和 -。")
     if len(password) < 6:
         raise ApiError(400, "密码至少 6 位。")
     try:
         uid = app.store.create_user(username, auth.hash_password(password), display[:24],
-                                    can_upload=1 if b.get("can_upload") else 0,
-                                    initial_password=password, level=5)
+                                    can_upload=int(_flag(b.get("can_upload", False))),
+                                    level=5)
     except StoreError as exc:
         raise ApiError(400, str(exc)) from exc
     app.store.audit(u["id"], "admin_create_user", f"uid={uid} name={username}")
@@ -1191,15 +1303,14 @@ def api_admin_user_edit(app: App, req: dict, id: str):
             raise ApiError(400, "显示名要 1~24 个字。")
         fields["display_name"] = display
     if "can_upload" in b:
-        fields["can_upload"] = 1 if b.get("can_upload") else 0
-    if fields:
-        app.store.update_user(int(id), **fields)
+        fields["can_upload"] = int(_flag(b["can_upload"]))
     if b.get("password"):
-        pwd = str(b["password"])
-        if len(pwd) < 6:
+        pwd = b["password"]
+        if not isinstance(pwd, str) or len(pwd) < 6:
             raise ApiError(400, "密码至少 6 位。")
-        app.store.set_password_hash(int(id), auth.hash_password(pwd), plain_password=pwd)
-        app.store.delete_other_sessions(int(id))
+        app.store.set_password_hash(int(id), auth.hash_password(pwd), keep_token="", profile=fields)
+    elif fields:
+        app.store.update_user(int(id), **fields)
     app.store.audit(u["id"], "admin_edit_user", f"uid={id}")
     return {"user": public_user(app.store.get_user(int(id)))}
 
@@ -1212,15 +1323,12 @@ def api_admin_user_level(app: App, req: dict, id: str):
     target = app.store.get_user(int(id))
     if not target:
         raise ApiError(404, "没有这个用户。")
-    try:
-        level = int(req["body"].get("level"))
-    except (TypeError, ValueError):
-        raise ApiError(400, "等级要是 1~6 的整数。")
+    level = _integer(req["body"].get("level"), "等级要是 1~6 的整数。")
     if level not in permissions.DEFAULT_LEVEL_NAMES:
         raise ApiError(400, "等级要是 1~6。")
     if int(target["id"]) == int(u["id"]):
         raise ApiError(400, "不能改自己的等级（天尊是最高）。")
-    if permissions.level_of(target) == 1:
+    if level == 1 or permissions.level_of(target) == 1:
         raise ApiError(400, "不能再设置第二个天尊。")
     app.store.update_user(int(id), level=level)
     app.store.audit(u["id"], "set_level", f"uid={id} level={level}")
@@ -1246,12 +1354,12 @@ def api_admin_user_points(app: App, req: dict, id: str):
     target = app.store.get_user(int(id))
     if not target:
         raise ApiError(404, "没有这个用户。")
-    try:
-        delta = int(req["body"].get("delta"))
-    except (TypeError, ValueError):
-        raise ApiError(400, "delta 要整数。")
+    delta = _integer(req["body"].get("delta"), "delta 要整数。")
     reason = str(req["body"].get("reason") or "管理员调整")[:80]
-    app.store.add_points(int(id), delta, reason)
+    try:
+        app.store.add_points(int(id), delta, reason)
+    except StoreError as exc:
+        raise ApiError(400, str(exc)) from exc
     app.store.audit(u["id"], "admin_points", f"uid={id} delta={delta}")
     return {"user": public_user(app.store.get_user(int(id)))}
 
@@ -1261,7 +1369,7 @@ def api_admin_user_sponsor(app: App, req: dict, id: str):
     u = _require_admin(req)
     if not app.store.get_user(int(id)):
         raise ApiError(404, "没有这个用户。")
-    on = bool(req["body"].get("on", True))
+    on = _flag(req["body"].get("on", True))
     try:
         app.store.set_sponsor(int(id), on)
     except StoreError as exc:
@@ -1314,7 +1422,8 @@ def api_admin_blueprint_edit(app: App, req: dict, id: str):
         k = str(b.get("kind") or "").strip().lower()
         if k not in KINDS:
             raise ApiError(400, "类型只能是工厂 / 戴森球 / 机甲。")
-        fields["kind"] = k
+        if k != bp["kind"]:
+            raise ApiError(400, "蓝图类型由原文件决定，更换类型请重新投稿。")
     if "status" in b:
         st = str(b.get("status") or "")
         if st not in ("published", "hidden"):
@@ -1345,19 +1454,19 @@ def api_admin_status(app: App, req: dict, id: str):
 
 def _local_guard(app: App):
     if not app.local_enabled:
-        raise ApiError(404, "本机功能没开（启动时加 --local 才有）。")
+        raise ApiError(404, "本机功能未开启，请在本机使用桌面版。")
 
 
 @route("GET", r"/api/local/status")
 def api_local_status(app: App, req: dict):
     _local_guard(app)
-    loc = sync.get_locations(app.data_dir)
-    st = sync.sync_status(app.data_dir, req["user"]["id"] if req["user"] else None)
+    u = _require_user(req)
+    st = sync.sync_status(app.data_dir, u["id"])
     cfg = load_local_config(app.data_dir)
     undo_rec = load_undo_record(app.data_dir)
     return {
         "enabled": True,
-        "location": loc,
+        "location": st["location"],
         "game_running": paths.is_game_running(),
         "last_sync_at": st.get("last_sync_at"),
         "items": st.get("items") or [],
@@ -1365,7 +1474,7 @@ def api_local_status(app: App, req: dict):
         "sync_interval": app.sync_interval,
         "game_dir_setting": cfg.get("game_dir", ""),
         "manual_blueprint_dir": cfg.get("manual_blueprint_dir", ""),
-        "last_sync": app._last_sync or None,
+        "last_sync": st.get("last_sync"),
         "undo_migration": view_undo(undo_rec),
     }
 
@@ -1386,16 +1495,22 @@ def api_local_settings(app: App, req: dict):
     _local_guard(app)
     u = _require_user(req)
     b = req["body"]
-    cfg = load_local_config(app.data_dir)
+    changes = {}
     if "game_dir" in b:
-        cfg["game_dir"] = str(b.get("game_dir") or "").strip()
+        game = str(b.get("game_dir") or "").strip()
+        if "\x00" in game:
+            raise ApiError(400, "游戏目录含无效字符。")
+        changes["game_dir"] = game
     if "manual_blueprint_dir" in b:
         v = str(b.get("manual_blueprint_dir") or "").strip()
-        if v and not Path(v).is_dir():
+        if v and ("\x00" in v or not Path(v).is_dir()):
             raise ApiError(400, f"这个目录不存在：{v}")
-        cfg["manual_blueprint_dir"] = v
-    save_local_config(app.data_dir, cfg)
-    app.store.audit(u["id"], "local_settings", json.dumps(cfg, ensure_ascii=False))
+        changes["manual_blueprint_dir"] = v
+    try:
+        sync.update_local_settings(app.data_dir, **changes)
+    except (ValueError, OSError) as exc:
+        raise ApiError(400, f"本机设置未保存，请检查原配置和目录权限。{exc}") from exc
+    app.store.audit(u["id"], "local_settings", ",".join(changes))
     return {"location": sync.get_locations(app.data_dir)}
 
 
@@ -1403,9 +1518,10 @@ def api_local_settings(app: App, req: dict):
 def api_local_sync(app: App, req: dict):
     _local_guard(app)
     u = _require_user(req)
-    rep = sync.sync_subscriptions(app.store, u["id"], data_dir=app.data_dir)
-    app._last_sync = rep
-    return rep
+    try:
+        return sync.sync_subscriptions(app.store, u["id"], data_dir=app.data_dir)
+    except OSError as exc:
+        raise ApiError(400, str(exc)) from exc
 
 
 @route("POST", r"/api/local/migrate")
@@ -1414,37 +1530,26 @@ def api_local_migrate(app: App, req: dict):
     u = _require_user(req)
     b = req["body"]
     new_root = str(b.get("new_docs_root") or "").strip()
-    if not new_root:
-        raise ApiError(400, "要给新位置。")
+    if not new_root or "\x00" in new_root:
+        raise ApiError(400, "请提供有效的新位置。")
     loc = sync.get_locations(app.data_dir)
     game_dir = b.get("game_dir") or loc.get("game_detected") or ""
-    if not game_dir or not Path(game_dir).is_dir():
+    if not isinstance(game_dir, str) or not game_dir or "\x00" in game_dir or not Path(game_dir).is_dir():
         raise ApiError(400, "没找到戴森球计划的游戏目录。先在设置里选一下游戏目录。")
-    manual = loc.get("manual_blueprint_dir") or None
-    cfg_before = load_local_config(app.data_dir)
-    old_manual = str(cfg_before.get("manual_blueprint_dir") or "")
-    old_path_text = paths.read_path_txt(game_dir)
     try:
-        report = migrate_blueprint_dir(
-            game_dir, new_root, manual_blueprint_dir=manual,
-            ignore_running_game=bool(b.get("ignore_running_game")))
+        report = migrate_with_undo(
+            game_dir, new_root, app.data_dir,
+            ignore_running_game=_flag(b.get("ignore_running_game", False)))
     except MigrationError as exc:
-        raise ApiError(400, str(exc))
-    save_undo_record(app.data_dir, report, old_path_text=old_path_text,
-                     old_manual_blueprint_dir=old_manual)
-    # 迁移成功后清掉手动蓝图目录：以后按 path.txt 走
-    cfg = load_local_config(app.data_dir)
-    if cfg.get("manual_blueprint_dir"):
-        cfg["manual_blueprint_dir"] = ""
-        save_local_config(app.data_dir, cfg)
-    app.store.audit(u["id"], "migrate",
-                    f"{report.old_blueprint_dir} -> {report.new_blueprint_dir}")
+        raise ApiError(400, str(exc)) from exc
+    app.store.audit(u["id"], "migrate", "completed")
     out = report.__dict__.copy()
     out["location"] = sync.get_locations(app.data_dir)
     try:
         out["sync"] = sync.sync_subscriptions(app.store, u["id"], data_dir=app.data_dir)
-    except Exception:
+    except Exception as exc:
         app.log_error("sync after migrate failed")
+        out["sync_error"] = str(exc) or "本机同步未完成。"
     return out
 
 
@@ -1459,15 +1564,10 @@ def api_local_migrate_undo(app: App, req: dict):
     try:
         res = undo_last_migration(
             game_dir, app.data_dir,
-            ignore_running_game=bool(req["body"].get("ignore_running_game")))
+            ignore_running_game=_flag(req["body"].get("ignore_running_game", False)))
     except MigrationError as exc:
         raise ApiError(400, str(exc)) from exc
-    rec = res.get("record") or {}
-    cfg = load_local_config(app.data_dir)
-    cfg["manual_blueprint_dir"] = rec.get("old_manual_blueprint_dir") or ""
-    save_local_config(app.data_dir, cfg)
-    app.store.audit(u["id"], "undo_migrate",
-                    f"{res.get('from_docs_root')} -> {res.get('restored_docs_root')}")
+    app.store.audit(u["id"], "undo_migrate", "completed")
     out = {
         "ok": True,
         "restored_docs_root": res.get("restored_docs_root"),
@@ -1477,8 +1577,9 @@ def api_local_migrate_undo(app: App, req: dict):
     }
     try:
         out["sync"] = sync.sync_subscriptions(app.store, u["id"], data_dir=app.data_dir)
-    except Exception:
+    except Exception as exc:
         app.log_error("sync after migration undo failed")
+        out["sync_error"] = str(exc) or "本机同步未完成。"
     return out
 
 
@@ -1486,8 +1587,29 @@ def api_local_migrate_undo(app: App, req: dict):
 # 请求处理
 # --------------------------------------------------------------------------- #
 
+def _reject_constant(value):
+    raise ValueError("JSON 不支持非有限数值。")
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "DSPM/" + __version__
+
+    # 不把邀请码、查询串、单张蓝图或账号编号写入访问日志和异常上下文。
+    def _log_path(self):
+        path = getattr(self, "path", "").partition("?")[0]
+        if path.startswith("/api/admin/invites/"):
+            return "/api/admin/invites/:code"
+        if not any(rx.fullmatch(path) for _, rx, _ in ROUTES):
+            return "/" if path == "/" else "<other>"
+        return re.sub(r"/[0-9]+(?=/|$)", "/:id", path)
+
+    def log_error(self, fmt, *args):
+        # 基类会包含未经筛选的请求行。
+        self.log_message("HTTP 请求处理失败")
+
+    def log_request(self, code="-", size="-"):
+        method = self.command if self.command in {"GET", "POST", "PUT", "DELETE"} else "-"
+        self.log_message("%s %s %s %s", method, self._log_path(), code, size)
 
     def log_message(self, fmt, *args):  # noqa: A003
         try:
@@ -1503,6 +1625,9 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "same-origin")
+        self.send_header("X-Frame-Options", "DENY")
         for k, v in (extra_headers or []):
             self.send_header(k, v)
         self.end_headers()
@@ -1528,26 +1653,65 @@ class Handler(BaseHTTPRequestHandler):
         return ""
 
     def _read_body(self) -> dict:
-        try:
-            n = int(self.headers.get("Content-Length") or 0)
-        except ValueError:
-            n = 0
+        lengths = self.headers.get_all("Content-Length", [])
+        if "Transfer-Encoding" in self.headers or len(lengths) > 1:
+            raise ApiError(400, "不支持这种请求体长度声明。")
+        length = lengths[0] if lengths else "0"
+        if not re.fullmatch("[0-9]{1,19}", length):
+            raise ApiError(400, "请求体长度无效。")
+        n = int(length)
         if n > MAX_BODY:
             raise ApiError(413, "上传的东西太大了（上限 24MB）。")
-        if n <= 0:
+        if not n:
             return {}
+        if self.headers.get_content_type() != "application/json":
+            raise ApiError(415, "请求体需要使用 application/json。")
         raw = self.rfile.read(n)
+        if len(raw) != n:
+            raise ApiError(400, "请求体传输不完整。")
         try:
-            data = json.loads(raw.decode("utf-8"))
-        except Exception:
-            raise ApiError(400, "请求体不是 JSON。")
+            data = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
+        except (ValueError, RecursionError) as exc:
+            raise ApiError(400, "请求体不是有效 JSON。") from exc
         if not isinstance(data, dict):
             raise ApiError(400, "请求体得是 JSON 对象。")
         return data
 
-    def _is_loopback(self) -> bool:
-        host = self.client_address[0] if self.client_address else ""
-        return host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
+    def _check_api_request(self, path: str) -> None:
+        # 桌面模式的令牌只在内存里。即使知道本机端口也不能直接调用桌面端接口。
+        expected = self.server.desktop_token
+        if expected:
+            token = self.headers.get("X-DSPM-Desktop", "")
+            if not token.isascii() or not secrets.compare_digest(token, expected):
+                raise ApiError(403, "请从当前桌面窗口操作。")
+
+        hosts = self.headers.get_all("Host", [])
+        if len(hosts) != 1 or not hosts[0]:
+            raise ApiError(400, "缺少有效的本机服务地址。")
+        host = hosts[0].lower()
+        if self.server.loopback:
+            ip, port = self.server.server_address[:2]
+            allowed = {f"{ip}:{port}", f"localhost:{port}"}
+            if port == 80:
+                allowed.update((ip, "localhost"))
+            if host not in allowed or not ipaddress.ip_address(self.client_address[0]).is_loopback:
+                raise ApiError(403, "本机服务地址不匹配。")
+        elif path in ("/api/setup", "/api/update/check", "/api/update/announced"):
+            raise ApiError(403, "此操作只能通过本机服务执行。")
+
+        # 保留老客户端无浏览器头的调用。浏览器提供来源时一律核对，包含会结算积分的下载。
+        site = self.headers.get("Sec-Fetch-Site")
+        if site and site not in ("same-origin", "none"):
+            raise ApiError(403, "不允许跨站访问。")
+        for header in ("Origin", "Referer"):
+            for source in self.headers.get_all(header, []):
+                try:
+                    url = urllib.parse.urlsplit(source)
+                except ValueError as exc:
+                    raise ApiError(403, "请求来源无效。") from exc
+                schemes = ("http",) if self.server.loopback else ("http", "https")
+                if url.scheme not in schemes or url.netloc.lower() != host:
+                    raise ApiError(403, "请求来源不匹配。")
 
     # -- static
 
@@ -1559,7 +1723,7 @@ class Handler(BaseHTTPRequestHandler):
         if "/" in rel or "\\" in rel or ".." in rel:
             return False
         f = WEB_DIR / rel
-        if not f.is_file():
+        if not f.is_file() or f.resolve().parent != WEB_DIR.resolve():
             return False
         ctype, _ = mimetypes.guess_type(str(f))
         if not ctype:
@@ -1572,8 +1736,10 @@ class Handler(BaseHTTPRequestHandler):
     # -- dispatch
 
     def _dispatch(self, method: str):
-        parsed = urllib.parse.urlparse(self.path)
-        p = parsed.path
+        p, _, query = self.path.partition("?")
+        if not p.startswith("/"):
+            self.send_json(400, {"error": "无效的请求路径。"})
+            return
 
         if method == "GET" and not p.startswith("/api/"):
             if self.server.app.web_enabled and self._serve_static(p):
@@ -1591,20 +1757,26 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, "找不到这个页面".encode("utf-8"), "text/plain; charset=utf-8")
             return
 
-        token = self._cookie_token()
-        user = self.server.app.store.get_user_by_session(token) if token else None
-        args = urllib.parse.parse_qs(parsed.query)
-        req = {"token": token, "user": user, "args": args, "body": {}, "headers": self.headers}
-
         try:
-            if method in ("POST", "DELETE"):
-                req["body"] = self._read_body()
+            self._check_api_request(p)
+            try:
+                args = urllib.parse.parse_qs(query, max_num_fields=128)
+            except ValueError as exc:
+                raise ApiError(400, "查询参数过多。") from exc
+            body = self._read_body() if method in ("POST", "DELETE") else {}
+            # 在收到完整内容后重新读取当前会话，避免上传期间已退出或已被撤权。
+            token = self._cookie_token()
+            user = self.server.app.store.get_user_by_session(token) if token else None
+            req = {"token": token, "user": user, "args": args, "body": body, "headers": self.headers}
             for m, rx, fn in ROUTES:
                 if m != method:
                     continue
-                mt = rx.match(p)
+                mt = rx.fullmatch(p)
                 if not mt:
                     continue
+                identifier = mt.groupdict().get("id")
+                if identifier is not None and (len(identifier) > 19 or not 0 < int(identifier) < 2**63):
+                    raise ApiError(400, "编号超出范围。")
                 result = fn(self.server.app, req, **mt.groupdict())
                 if req.get("_raw_file") is not None:
                     data, name = req["_raw_file"]
@@ -1631,7 +1803,7 @@ class Handler(BaseHTTPRequestHandler):
         except StoreError as exc:
             self.send_json(400, {"error": str(exc)})
         except Exception:  # noqa: BLE001
-            self.server.app.log_error(f"{method} {p}")
+            self.server.app.log_error(f"{method} {self._log_path()}")
             try:
                 self.send_json(500, {"error": "服务器内部出错了，日志里记了。"})
             except Exception:
@@ -1654,18 +1826,28 @@ class Server(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
 
-    def __init__(self, addr, app: App):
+    def __init__(self, addr, app: App, *, desktop_token: str = ""):
         self.app = app
+        self.desktop_token = desktop_token
         super().__init__(addr, Handler)
+        self.loopback = ipaddress.ip_address(self.server_address[0]).is_loopback
+        if not self.loopback:
+            # 不只限制 /local。订阅、后台任务也会写本机游戏目录。
+            app.local_enabled = False
+            app.auto_sync = False
+
+    def get_request(self):
+        conn, address = super().get_request()
+        conn.settimeout(60)
+        return conn, address
 
 
 def create_server(data_dir, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
                   local_enabled: bool = True, auto_sync: bool = True,
-                  sync_interval: float = 20.0, web_enabled: bool = False) -> Server:
+                  sync_interval: float = 20.0, web_enabled: bool = False, desktop_token: str = "") -> Server:
     app = App(data_dir, local_enabled=local_enabled, auto_sync=auto_sync,
               sync_interval=sync_interval, web_enabled=web_enabled)
-    srv = Server((host, port), app)
-    return srv
+    return Server((host, port), app, desktop_token=desktop_token)
 
 
 def serve(data_dir, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
@@ -1679,6 +1861,8 @@ def serve(data_dir, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
     url = f"http://{host}:{srv.server_address[1]}/"
     print(f"蓝图管理平台起来了：{url}")
     print(f"数据目录：{app.data_dir}")
+    if not srv.loopback:
+        print("当前监听非回环地址，已关闭本机操作和自动同步。首次使用请先在本机初始化管理员。")
     print("按 Ctrl+C 停。")
     if open_browser:
         try:

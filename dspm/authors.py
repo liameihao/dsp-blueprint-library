@@ -138,7 +138,8 @@ def claim_cutoff(store) -> int | None:
     """正式版发布 + 1 年。没设 formal_release_at 就是 None。"""
     try:
         raw = store.get_setting("formal_release_at")
-        return int(raw) + CLAIM_PERIOD_SECONDS if raw else None
+        released = int(raw or 0)
+        return released + CLAIM_PERIOD_SECONDS if released > 0 else None
     except (TypeError, ValueError):
         return None
 
@@ -153,16 +154,33 @@ def expire_unclaimed_authors(store, now: int | None = None) -> dict:
     if cutoff is None or now < cutoff:
         return {"expired": 0, "cutoff": cutoff, "ids": []}
     with store.conn() as c:
+        # 与首次登录互斥。部分旧库已有认领列却未回填，登录时间本身也能证明认领。
+        c.execute("BEGIN IMMEDIATE")
         rows = c.execute(
-            "SELECT id, username, display_name FROM users WHERE is_author=1"
-            " AND claimed_at IS NULL").fetchall()
-    ids = [int(r["id"]) for r in rows]
-    for r in rows:
-        uid = int(r["id"])
-        with store.conn() as c:
+            "SELECT id FROM users WHERE is_author=1 AND role<>'admin' AND level>2"
+            " AND claimed_at IS NULL AND COALESCE(first_login_at,0)=0"
+            " AND COALESCE(last_login_at,0)=0"
+            # 有实际操作的旧账号也不能当作未认领的预置账号，避免误删其收藏、购买或订阅。
+            " AND NOT EXISTS (SELECT 1 FROM sessions WHERE user_id=users.id)"
+            " AND NOT EXISTS (SELECT 1 FROM user_favorites WHERE user_id=users.id)"
+            " AND NOT EXISTS (SELECT 1 FROM blueprint_history WHERE user_id=users.id)"
+            " AND NOT EXISTS (SELECT 1 FROM subscriptions WHERE user_id=users.id)"
+            " AND NOT EXISTS (SELECT 1 FROM usage WHERE user_id=users.id)"
+            " AND NOT EXISTS (SELECT 1 FROM ratings WHERE user_id=users.id)"
+            " AND NOT EXISTS (SELECT 1 FROM blueprint_purchases WHERE user_id=users.id)"
+            " AND NOT EXISTS (SELECT 1 FROM user_items WHERE user_id=users.id)"
+            " AND NOT EXISTS (SELECT 1 FROM follows WHERE follower_id=users.id)"
+            " AND NOT EXISTS (SELECT 1 FROM reports WHERE reporter_id=users.id)"
+            " AND NOT EXISTS (SELECT 1 FROM arbitration_votes WHERE user_id=users.id)"
+            " AND COALESCE(points,0)=0 AND COALESCE(author_points,0)=0"
+            " AND COALESCE(last_checkin_day,'')=''").fetchall()
+        ids = [int(r["id"]) for r in rows]
+        for uid in ids:
             c.execute("UPDATE blueprints SET author_name='佚名', author_id=NULL"
-                      " WHERE author_id=? OR (author_name=? AND author_id IS NULL)",
-                      (uid, r["display_name"] or ""))
-            c.execute("DELETE FROM sessions WHERE user_id=?", (uid,))
+                      " WHERE author_id=?", (uid,))
+            c.execute("UPDATE blueprints SET uploader_id=NULL WHERE uploader_id=?", (uid,))
+            c.execute("DELETE FROM follows WHERE followed_id=?", (uid,))
+            c.execute("DELETE FROM settings WHERE key=? OR (key='active_user_id' AND value=?)",
+                      (f"record_history:{uid}", str(uid)))
             c.execute("DELETE FROM users WHERE id=?", (uid,))
     return {"expired": len(ids), "cutoff": cutoff, "ids": ids}

@@ -2,23 +2,28 @@
 
 from __future__ import annotations
 
-import base64
-import gzip
 import hashlib
-import struct
 import urllib.parse
 
-from dspbp.codec import Blueprint, BlueprintError
+from dspbp.codec import (
+    MAX_TEXT_BYTES, PREFIX, Blueprint, BlueprintError, UnsupportedDataVersion,
+    decode_payload, normalize_text,
+)
 from dspbp.md5f import md5f
 
-PREFIX = "BLUEPRINT:"
 DYSON_PREFIX = "DYBP:"
 MECHA_MAGIC = b"DSPMechaAppearance"
-MAX_TEXT_BYTES = 16 * 1024 * 1024
 
 
 class BlueprintTextError(ValueError):
     """蓝图文本不合法。消息能直接给用户看。"""
+
+
+def _normalize(text: str) -> str:
+    try:
+        return normalize_text(text)
+    except BlueprintError as exc:
+        raise BlueprintTextError(str(exc)) from exc
 
 
 def inspect_blueprint_text(text: str) -> dict:
@@ -27,11 +32,7 @@ def inspect_blueprint_text(text: str) -> dict:
     返回：fingerprint(尾部 MD5F) / short_desc / long_desc / declared_author /
     game_version / header_version / data_version / buildings / bounds。
     """
-    if not isinstance(text, str):
-        raise BlueprintTextError("蓝图得是文本。")
-    if len(text.encode("utf-8", errors="ignore")) > MAX_TEXT_BYTES:
-        raise BlueprintTextError("蓝图太大了（超过 16MB），不收。")
-    text = text.strip().lstrip("\ufeff").strip()
+    text = _normalize(text)
     if not text.startswith(PREFIX):
         raise BlueprintTextError("不是蓝图：开头没有 BLUEPRINT:")
 
@@ -48,7 +49,7 @@ def inspect_blueprint_text(text: str) -> dict:
     if checksum != expected.upper():
         raise BlueprintTextError("蓝图校验没过：文件被改过，或者不是游戏原样导出的蓝图。")
 
-    parts = text[len(PREFIX):first].rstrip(",").split(",")
+    parts = text[len(PREFIX):first].split(",", 15)
     if len(parts) < 11:
         raise BlueprintTextError("蓝图头部字段不全。")
     try:
@@ -78,15 +79,11 @@ def inspect_blueprint_text(text: str) -> dict:
             short_desc = bp.short_desc
         if not long_desc:
             long_desc = bp.long_desc
-    except BlueprintError:
-        # 数据体版本不支持（v2）也要能收：只读 gzip 开头的版本号
-        try:
-            raw = gzip.decompress(base64.b64decode(text[first + 1:last]))
-            data_version = struct.unpack_from("<I", raw, 0)[0]
-        except Exception as exc:
-            raise BlueprintTextError(f"蓝图数据段解不开：{exc}") from exc
-        if data_version == 1:
-            raise BlueprintTextError("蓝图数据段是 v1，但解析失败（可能是被截断了）。")
+    except UnsupportedDataVersion as exc:
+        # 新版数据体保留原件和头部信息，无需再次解压。
+        data_version = exc.version
+    except BlueprintError as exc:
+        raise BlueprintTextError(str(exc)) from exc
 
     return {
         "fingerprint": checksum,
@@ -108,11 +105,7 @@ def inspect_dyson_text(text: str) -> dict:
     外层跟工厂蓝图一样：``DYBP:<头>,...\"<base64(gzip)>\"<32位 MD5F>``。
     头部第 2 段是游戏版本，第 4 段是戴森蓝图类型（3 = 太阳帆轨道）。
     """
-    if not isinstance(text, str):
-        raise BlueprintTextError("戴森球蓝图得是文本。")
-    if len(text.encode("utf-8", errors="ignore")) > MAX_TEXT_BYTES:
-        raise BlueprintTextError("蓝图太大了（超过 16MB），不收。")
-    text = text.strip().lstrip("\ufeff").strip()
+    text = _normalize(text)
     if not text.startswith(DYSON_PREFIX):
         raise BlueprintTextError("不是戴森球蓝图：开头没有 DYBP:")
     first = text.find('"', len(DYSON_PREFIX))
@@ -127,11 +120,14 @@ def inspect_dyson_text(text: str) -> dict:
     expected = md5f(text[:last].encode("utf-8")).upper()
     if checksum != expected:
         raise BlueprintTextError("戴森球蓝图校验没过：文件被改过，或者不是游戏原样导出的。")
-    parts = text[len(DYSON_PREFIX):first].rstrip(",").split(",")
+    parts = text[len(DYSON_PREFIX):first].rstrip(",").split(",", 5)
     if len(parts) < 4:
         raise BlueprintTextError("戴森球蓝图头部字段不全。")
     try:
         header_version = parts[0]
+        data_version = int(header_version) if header_version.isdecimal() else 0
+        if data_version.bit_length() > 32:
+            raise ValueError("数据版本号超出范围")
         game_version = parts[2]
         dyson_type = int(parts[3])
         layer_count = int(parts[4]) if len(parts) > 4 and parts[4] != "" else 0
@@ -139,8 +135,8 @@ def inspect_dyson_text(text: str) -> dict:
         raise BlueprintTextError("戴森球蓝图头部读不出来。") from exc
     # 数据段至少得能解压
     try:
-        gzip.decompress(base64.b64decode(text[first + 1:last]))
-    except Exception as exc:
+        decode_payload(text[first + 1:last])
+    except BlueprintError as exc:
         raise BlueprintTextError(f"戴森球蓝图数据段解不开：{exc}") from exc
 
     return {
@@ -150,7 +146,7 @@ def inspect_dyson_text(text: str) -> dict:
         "declared_author": "",
         "game_version": game_version,
         "header_version": str(header_version),
-        "data_version": int(header_version) if str(header_version).isdigit() else 0,
+        "data_version": data_version,
         "buildings": 0,
         "bounds": "",
         "text": text,
@@ -166,9 +162,9 @@ def inspect_mecha_bytes(data: bytes, file_name: str = "") -> dict:
     """
     if not isinstance(data, (bytes, bytearray)):
         raise BlueprintTextError("机甲蓝图得是文件内容。")
-    data = bytes(data)
     if len(data) > MAX_TEXT_BYTES:
-        raise BlueprintTextError("机甲蓝图太大了（超过 16MB），不收。")
+        raise BlueprintTextError(f"机甲蓝图超出大小上限（{MAX_TEXT_BYTES / 1024**2:g} MiB）。")
+    data = bytes(data)
     # 文件最前面是 0x12（18，后面名字的长度），然后是 DSPMechaAppearance
     if not (data.startswith(b"\x12" + MECHA_MAGIC) or data.startswith(MECHA_MAGIC)):
         raise BlueprintTextError("不是机甲蓝图：.mecha 文件头不对（应该以 DSPMechaAppearance 开头）。")
