@@ -744,7 +744,7 @@ async function renderLogin() {
           <h2>建管理员账号</h2>
           <div class="sub">这个账号是管理员，能生成邀请码、改作者、上下架蓝图。</div>
           <div class="field"><label>管理员用户名</label><input type="text" id="setup-username" autocomplete="username"></div>
-          <div class="field"><label>显示名（作者名）</label><input type="text" id="setup-display" maxlength="24" placeholder="不填就用用户名"></div>
+          <div class="field"><label>昵称（最多 8 个字符）</label><input type="text" id="setup-display" placeholder="留空使用登录账号的前 8 个字符"></div>
           <div class="field"><label>密码（至少 6 位）</label><input type="password" id="setup-password" autocomplete="new-password"></div>
           <button class="btn primary" type="submit">建好并进去</button>
           <div class="box-msg error" id="setup-msg" hidden></div>
@@ -786,7 +786,7 @@ async function renderLogin() {
           <div class="sub">邀请码找管理员要。用户名只能用中文、字母、数字、_ 和 -。</div>
           <div class="field"><label>邀请码</label><input type="text" id="reg-invite" placeholder="DSP-XXXX-XXXX" autocomplete="off"></div>
           <div class="field"><label>用户名</label><input type="text" id="reg-username" autocomplete="username"></div>
-          <div class="field"><label>显示名（作者名）</label><input type="text" id="reg-display" maxlength="24"></div>
+          <div class="field"><label>昵称（最多 8 个字符）</label><input type="text" id="reg-display" placeholder="留空使用登录账号的前 8 个字符"></div>
           <div class="field"><label>密码（至少 6 位）</label><input type="password" id="reg-password" autocomplete="new-password"></div>
           <button class="btn gold" type="submit">注册</button>
           <div class="box-msg error" id="reg-msg" hidden></div>

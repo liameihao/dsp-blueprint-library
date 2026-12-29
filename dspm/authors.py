@@ -180,6 +180,7 @@ def expire_unclaimed_authors(store, now: int | None = None) -> dict:
                       " WHERE author_id=?", (uid,))
             c.execute("UPDATE blueprints SET uploader_id=NULL WHERE uploader_id=?", (uid,))
             c.execute("DELETE FROM follows WHERE followed_id=?", (uid,))
+            c.execute("DELETE FROM user_favorite_pauses WHERE user_id=?", (uid,))
             c.execute("DELETE FROM settings WHERE key=? OR (key='active_user_id' AND value=?)",
                       (f"record_history:{uid}", str(uid)))
             c.execute("DELETE FROM users WHERE id=?", (uid,))

@@ -151,3 +151,38 @@ class CatalogPageTest(unittest.TestCase):
         self.assertEqual(len({c.y() for c in cards}), 1)
         for card in cards:
             self.assertTrue(self.page.scroll.viewport().rect().contains(card.geometry()))
+
+    def test_wide_filter_controls_wrap_and_return_to_one_row(self):
+        page = self.page
+        # 在任意平台放大按钮的原生尺寸提示，模拟 Windows 字体与样式差异。
+        page.setStyleSheet("QFrame#kindSwitch QPushButton { min-width: 80px; }")
+        page.stats_lbl.setStyleSheet("font-size: 22px;")
+        kind = page.kind_buttons["factory"]
+        reset = next(b for b in page.findChildren(QPushButton) if b.text() == "全部重置")
+        filters = (page.cat_combo, page.ver_combo, page.product_combo, page.sort_combo, reset)
+
+        def bounds(widget):
+            return widget.rect().translated(widget.mapTo(page, widget.rect().topLeft()))
+
+        for width in (916, 1250, 916):
+            page.resize(width, 698)
+            self.app.processEvents()
+            self.app.processEvents()
+            self.assertEqual(page.width(), width)
+            self.assertEqual(page.scroll.horizontalScrollBar().maximum(), 0)
+            for widget in (*page.kind_buttons.values(), *filters):
+                self.assertTrue(widget.isVisible())
+                self.assertTrue(page.rect().contains(bounds(widget)))
+            self.assertLess(bounds(page.stats_lbl).right(), bounds(page.search).left())
+            self.assertLess(bounds(page.cat_combo).bottom(), bounds(page.view_buttons[None]).top())
+            if width == 916:
+                self.assertLess(bounds(kind).bottom(), bounds(page.cat_combo).top())
+            else:
+                self.assertTrue(bounds(kind).top() <= bounds(page.cat_combo).center().y()
+                                <= bounds(kind).bottom())
+        kind.click()
+        self._wait()
+        self.assertEqual(self.api.params["kind"], "factory")
+        reset.click()
+        self._wait()
+        self.assertEqual(self.api.params["kind"], "")

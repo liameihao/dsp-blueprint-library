@@ -67,6 +67,7 @@ from ..bpcheck import DYSON_PREFIX, MAX_TEXT_BYTES, PREFIX
 from ..config import load_local_config
 from ..kinds import KIND_EXT, kind_label
 from ..input_items import INPUT_EXTRA_ICONS, INPUT_GROUP_ORDER, INPUT_GROUPS
+from ..nicknames import DEFAULT_HINT, MAX_NICKNAME, NicknameError, nickname
 from ..paths import replace_file
 from ..product_data import GROUP_ORDER, PRODUCT_GROUPS
 from ..product_icons import PRODUCT_ICON_FILES
@@ -82,6 +83,7 @@ from .production import ProductionEditor
 from .theme import asset_path, make_icon
 from .widgets import (
     BlueprintCard,
+    ElidedLabel,
     set_scroll_content,
     button,
     chip,
@@ -110,8 +112,10 @@ KIND_HELP = {
 
 
 def open_external_url(url: str) -> bool:
-    """Windows 上先用 ShellExecute (os.startfile)，再走 Qt / webbrowser。
-    Qt 的 openUrl 有时返回 True 但系统没真打开；不能信它的返回值就停。"""
+    """交给系统的默认浏览器，只有明确失败时才尝试下一个处理方式。"""
+    target = QUrl(url, QUrl.StrictMode)
+    if not target.isValid() or target.scheme() != "https" or not target.host():
+        return False
     if os.name == "nt":
         try:
             os.startfile(url)  # type: ignore[attr-defined]
@@ -119,18 +123,15 @@ def open_external_url(url: str) -> bool:
         except OSError:
             pass
     try:
-        if QDesktopServices.openUrl(QUrl(url)):
+        if QDesktopServices.openUrl(target):
             return True
-    except Exception:
+    except (OSError, RuntimeError):
         pass
-    try:
-        os.startfile(url)  # type: ignore[attr-defined]
-        return True
-    except Exception:
-        pass
+    if os.name == "nt":  # webbrowser 在 Windows 默认也会调用 startfile。
+        return False
     try:
         return bool(webbrowser.open(url))
-    except Exception:
+    except (OSError, webbrowser.Error):
         return False
 
 
@@ -435,6 +436,7 @@ class MainWindow(QMainWindow):
 
     def _profile(self, user_id, origin=None):
         own = self.user and user_id == self.user.get("id")
+        self.profile_page.active_tab = origin.tab if origin else 0
         self._activate("profile", self.profile_page, "me" if own else "")
         self._set_back_label(self.profile_page)
         self.profile_page.load(user_id, origin)
@@ -455,7 +457,6 @@ class MainWindow(QMainWindow):
         elif point.key == "detail":
             self._detail(point.identity, point)
         elif point.key == "profile":
-            self.profile_page.active_tab = point.tab
             self._profile(point.identity, point)
         else:
             self.show_page(point.key)
@@ -530,7 +531,7 @@ class Sidebar(QFrame):
         brand.addLayout(tv)
         brand.addStretch(1)
         v.addLayout(brand)
-        v.addSpacing(18)
+        v.addSpacing(10)
 
         self.nav_buttons: dict[str, QPushButton] = {}
         nav_icons = {"catalog": "dsp-icon-40.png", "submit": "factory-40-icon.png",
@@ -540,7 +541,7 @@ class Sidebar(QFrame):
                           ("arbitration", "裁决庭 · 测试"), ("wallet", "积分商城"), ("settings", "设置")):
             if key in ("catalog", "arbitration", "settings"):
                 if key != "catalog":
-                    v.addSpacing(13)
+                    v.addSpacing(9)
                 v.addWidget(lbl({"catalog": "蓝图库", "arbitration": "社区",
                                  "settings": "系统"}[key], "navGroup"))
             b = QPushButton(text)
@@ -579,14 +580,19 @@ class Sidebar(QFrame):
         identity.addWidget(self.avatar_lbl)
         account = QVBoxLayout()
         account.setSpacing(2)
-        self.uname = QLabel("未登录")
-        self.uname.setTextFormat(Qt.RichText)
+        self.uname = ElidedLabel("未登录")
         self.uname.setStyleSheet("font-size: 14px; font-weight: 600;")
+        self.sponsor_badge = lbl("✦ 星冕赞助者")
+        self.sponsor_badge.setStyleSheet(
+            "font-size: 11px; font-weight: 700; color: #f4dfa5; background: #2f2817;"
+            "border-radius: 4px; padding: 1px 6px;")
+        self.sponsor_badge.hide()
         self.urole = lbl("注册后能订阅、打分")
         self.urole.setStyleSheet("font-size: 11px; color: #9bb2be;")
-        for label in (self.uname, self.urole):
-            label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
-            account.addWidget(label)
+        self.urole.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        account.addWidget(self.uname)
+        account.addWidget(self.sponsor_badge, 0, Qt.AlignLeft)
+        account.addWidget(self.urole)
         identity.addLayout(account, 1)
         v.addLayout(identity)
         self.user_btn = QPushButton("登录 / 注册")
@@ -611,15 +617,16 @@ class Sidebar(QFrame):
 
     def refresh_user(self) -> None:
         u = self.w.user
+        self.sponsor_badge.setVisible(bool(u and u.get("sponsor_active")))
         if u:
-            self.uname.setText(sponsor_name_html(u.get("display_name") or u.get("username") or "",
-                                             bool(u.get("sponsor_active"))))
+            name = u.get("display_name") or u.get("username") or ""
+            self.uname.set_full_text(name)
             role = self.w.level_name_of(u)
             self.urole.setText(role)
-            self.uname.setToolTip(f"{self.uname.text()} · @{_html_escape(str(u.get('username', '')))}")
+            self.uname.setToolTip(literal_text(f"{name} · @{u.get('username', '')}"))
             self.user_btn.setText("退出登录")
         else:
-            self.uname.setText("未登录")
+            self.uname.set_full_text("未登录")
             self.uname.setToolTip("")
             self.urole.setText("首次使用，请先设置" if self.w.needs_setup else "登录后可订阅和评分")
             self.user_btn.setText("创建管理员" if self.w.needs_setup else "登录 / 注册")
@@ -781,6 +788,29 @@ class FileDropLabel(QLabel):
             super().dropEvent(event)
 
 
+class _CatalogFilters(QWidget):
+    """类型切换与筛选项能放下时共用一行，窄窗口下分成两行。"""
+
+    def __init__(self, kinds: QFrame, filters: QHBoxLayout):
+        super().__init__()
+        # 避免单行的最小宽度先撑大页面，导致收不到较窄的 resize 事件。
+        self.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(12)
+        row.addWidget(kinds)
+        row.addLayout(filters, 1)
+
+    def event(self, event):
+        if event.type() in (QEvent.Resize, QEvent.LayoutRequest):
+            row = self.layout()
+            needed = (row.itemAt(0).minimumSize().width() + row.spacing()
+                      + row.itemAt(1).minimumSize().width())
+            direction = QHBoxLayout.TopToBottom if self.width() < needed else QHBoxLayout.LeftToRight
+            row.setDirection(direction)
+        return super().event(event)
+
+
 class CatalogPage(QWidget):
     def __init__(self, window: MainWindow):
         super().__init__()
@@ -813,9 +843,9 @@ class CatalogPage(QWidget):
         heading.addWidget(lbl("蓝图广场", "h1"))
         self.stats_lbl = lbl("", "muted")
         self.stats_lbl.setTextFormat(Qt.RichText)
+        self.stats_lbl.setWordWrap(True)
         heading.addWidget(self.stats_lbl)
-        top.addLayout(heading)
-        top.addStretch(1)
+        top.addLayout(heading, 4)
         self.search = QLineEdit()
         self.search.setObjectName("catalogSearch")
         self.search.setPlaceholderText("搜索蓝图、作者、标签或产物")
@@ -852,8 +882,6 @@ class CatalogPage(QWidget):
             self.kind_group.addButton(b)
             self.kind_buttons[k] = b
             switches.addWidget(b)
-        tools.addWidget(kinds)
-        tools.addSpacing(4)
         self.cat_combo = QComboBox()
         self.cat_combo.setAccessibleName("分类")
         self.cat_combo.currentIndexChanged.connect(self.on_category)
@@ -879,7 +907,7 @@ class CatalogPage(QWidget):
             tools.addWidget(widget, 1)
         tools.addSpacing(4)
         tools.addWidget(link_button("全部重置", self.reset_filters))
-        v.addLayout(tools)
+        v.addWidget(_CatalogFilters(kinds, tools))
 
         self.view_buttons_layout = QGridLayout()
         self.view_buttons_layout.setHorizontalSpacing(6)
@@ -1468,9 +1496,11 @@ class DetailPage(QWidget):
 
     def _saved(self, result):
         saved = self._bp["favorited"] = result["favorited"]
-        self.favorite_button.setEnabled(self._bp.get("status") == "published" or saved)
+        enabled = self._bp.get("favorites_enabled", True)
+        self.favorite_button.setEnabled(saved or (enabled and self._bp.get("status") == "published"))
         self.favorite_button.setText("★ 已收藏" if saved else "☆ 收藏")
-        self.favorite_button.setToolTip("取消收藏" if saved else "只保存到当前账号，不扣积分")
+        tip = "只保存到当前账号，不扣积分" if enabled else "已暂停新增收藏，可在「我的收藏」中开启。"
+        self.favorite_button.setToolTip("取消收藏" if saved else tip)
 
     def load(self, bp_id: int, origin=None) -> None:
         self.bp_id = int(bp_id)
@@ -2694,7 +2724,7 @@ class MePage(QWidget):
         if not subs:
             w = QWidget()
             v = QVBoxLayout(w)
-            t = lbl("还没订阅。去蓝图广场逛逛 →", "muted")
+            t = lbl("还没有订阅的蓝图。", "muted")
             t.setAlignment(Qt.AlignCenter)
             v.addWidget(t)
             row = QHBoxLayout()
@@ -3350,13 +3380,14 @@ class ProfilePage(QWidget):
         info.addWidget(lbl(" · ".join(badges), "muted"))
         if u.get("bio"):
             info.addWidget(lbl(u["bio"], "muted", wrap=True))
-        buid = str(u.get("bilibili_uid") or "")
-        if buid.isdecimal() and len(buid) <= 15:
+        buid = str(u.get("bilibili_uid") or "").strip()
+        if buid.isdecimal() and len(buid) <= 15 and int(buid) > 0:
+            buid = str(int(buid))
+            url = "https://space.bilibili.com/" + buid
             br = QHBoxLayout()
-            br.addWidget(lbl("B站主页：", "muted"))
-            br.addWidget(link_button(f"space.bilibili.com/{buid} ↗",
-                                     lambda: self._open_bili(buid)))
-            br.addWidget(link_button("复制链接", lambda: self._copy_bili(buid)))
+            br.addWidget(link_button(f"B站主页：space.bilibili.com/{buid} ↗",
+                                     lambda: self._open_bili(url)))
+            br.addWidget(link_button("复制链接", lambda: self._copy_bili(url)))
             br.addStretch(1)
             info.addLayout(br)
         if is_self:
@@ -3409,13 +3440,11 @@ class ProfilePage(QWidget):
         except ApiError as exc:
             QMessageBox.warning(self, "关注失败", exc.message)
 
-    def _open_bili(self, uid: str) -> None:
-        url = "https://space.bilibili.com/" + str(uid)
+    def _open_bili(self, url: str) -> None:
         if not open_external_url(url):
             QMessageBox.information(self, "链接没打开", "手动复制到浏览器：\n" + url)
 
-    def _copy_bili(self, uid: str) -> None:
-        url = "https://space.bilibili.com/" + str(uid)
+    def _copy_bili(self, url: str) -> None:
         QApplication.clipboard().setText(url)
         self.w.statusBar().showMessage("已复制 B 站链接：" + url, 4000)
 
@@ -4121,7 +4150,7 @@ class SettingsPage(QWidget):
         al.setSpacing(8)
         al.addWidget(lbl("账号", "h2"))
         if not u:
-            al.addWidget(lbl("先登录，才能改用户名和密码。", "muted"))
+            al.addWidget(lbl("先登录，才能改昵称和密码。", "muted"))
             row = QHBoxLayout()
             row.addWidget(button("登录 / 注册", "primary", self.w.open_login))
             row.addStretch(1)
@@ -4141,8 +4170,11 @@ class SettingsPage(QWidget):
             avrow.addStretch(1)
             al.addLayout(avrow)
             row = QHBoxLayout()
-            row.addWidget(lbl("用户名", "muted"))
-            disp = QLineEdit(u.get("display_name") or "")
+            row.addWidget(lbl(f"昵称（最多 {MAX_NICKNAME} 字）", "muted"))
+            disp = QLineEdit(u.get("display_name") or u.get("username") or "")
+            disp.setAccessibleName("昵称")
+            if len(disp.text()) > MAX_NICKNAME:
+                disp.setToolTip(f"原昵称可保留，改名时请使用 1～{MAX_NICKNAME} 个字符。")
             disp.setMaximumWidth(280)
             row.addWidget(disp)
             buid = QLineEdit(u.get("bilibili_uid") or "")
@@ -4154,7 +4186,7 @@ class SettingsPage(QWidget):
             bio.setPlaceholderText("签名（别人能在你的主页看到）")
             bio.setMaximumWidth(260)
             row.addWidget(bio)
-            row.addWidget(button("保存用户名 / 签名", "ghost",
+            row.addWidget(button("保存昵称 / 签名", "ghost",
                                  lambda: self._save_profile(disp, bio, buid)))
             row.addStretch(1)
             al.addLayout(row)
@@ -4202,8 +4234,7 @@ class SettingsPage(QWidget):
         p.setTextInteractionFlags(Qt.TextSelectableByMouse)
         dl.addWidget(p)
         row = QHBoxLayout()
-        row.addWidget(button("打开数据目录", "ghost",
-                             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.w.data_dir)))))
+        row.addWidget(button("打开数据目录", "ghost", self._open_data_dir))
         row.addStretch(1)
         dl.addLayout(row)
         if local:
@@ -4230,20 +4261,32 @@ class SettingsPage(QWidget):
         scroll.setWidget(host)
         self._set(scroll)
 
+    def _open_data_dir(self) -> None:
+        path = str(self.w.data_dir)
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(path)):
+            QMessageBox.information(self, "无法打开数据目录", literal_text(f"可在文件管理器中打开以下路径：\n{path}"))
+
     def _save_profile(self, edit: QLineEdit, bio: QLineEdit | None = None,
                       buid: QLineEdit | None = None) -> None:
+        user = self.w.user or {}
+        current = user.get("display_name") or user.get("username") or ""
         try:
-            body = {"display_name": edit.text().strip()}
+            name = nickname(edit.text(), current=current)
+            body = {"display_name": name} if name != current else {}
             if bio is not None:
                 body["bio"] = bio.text().strip()
             if buid is not None:
                 body["bilibili_uid"] = buid.text().strip()
             r = self.w.api.post("/api/account/profile", body)
+        except NicknameError as exc:
+            QMessageBox.warning(self, "昵称不符合要求", str(exc))
+            edit.setFocus()
+            return
         except ApiError as exc:
             QMessageBox.warning(self, "改不了", exc.message)
             return
         self.w.set_user(r["user"])
-        self.w.statusBar().showMessage("用户名改好了", 3000)
+        self.w.statusBar().showMessage("个人资料已保存", 3000)
         self.refresh()
 
     def _set_default_avatar(self, n: int) -> None:
@@ -4575,7 +4618,7 @@ class AdminPage(QWidget):
         v = QVBoxLayout(w)
         v.setContentsMargins(4, 10, 4, 4)
         table = QTableWidget(len(users), 7)
-        table.setHorizontalHeaderLabels(["ID", "登录账号", "用户名", "权限等级", "上传资格", "首次登录", "认领"])
+        table.setHorizontalHeaderLabels(["ID", "登录账号", "昵称", "权限等级", "上传资格", "首次登录", "认领"])
         table.verticalHeader().setVisible(False)
         table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         table.setSelectionBehavior(QAbstractItemView.SelectRows)
@@ -4585,10 +4628,12 @@ class AdminPage(QWidget):
             idit.setData(Qt.UserRole, int(u["id"]))
             table.setItem(i, 0, idit)
             table.setItem(i, 1, QTableWidgetItem(u["username"]))
-            user_display = u.get("display_name") or ""
+            user_display = u.get("display_name") or u["username"]
+            name_item = QTableWidgetItem(user_display)
+            name_item.setData(Qt.UserRole, user_display)
             if int(u.get("sponsor_since") or 0) > 0:
-                user_display += "  ✦ 星冕赞助者"
-            table.setItem(i, 2, QTableWidgetItem(user_display))
+                name_item.setText(user_display + "  ✦ 星冕赞助者")
+            table.setItem(i, 2, name_item)
             lvl = int(u.get("level") or 5)
             lvel = _NumItem(f"{lvl} · {self.level_names.get(lvl, '')}")
             lvel.setData(Qt.UserRole, lvl)
@@ -4618,7 +4663,7 @@ class AdminPage(QWidget):
         row.addWidget(button("收回上传资格", "danger", lambda: self._set_upload(table, False),
                              "收回选中用户的上传资格"))
         row.addWidget(button("新建作者账号…", "primary", self._new_user))
-        row.addWidget(button("改用户名…", "ghost", lambda: self._rename_user(table)))
+        row.addWidget(button("改昵称…", "ghost", lambda: self._rename_user(table)))
         row.addWidget(button("重置密码…", "ghost", lambda: self._reset_user_password(table)))
         row.addWidget(button("调积分…", "ghost", lambda: self._adjust_points(table)))
         row.addWidget(button("设为赞助者…", "ghost", lambda: self._set_sponsor(table, True)))
@@ -4646,11 +4691,18 @@ class AdminPage(QWidget):
             QMessageBox.warning(self, "改不了", exc.message)
 
     def _new_user(self) -> None:
-        username, ok = QInputDialog.getText(self, "新建作者账号", "用户名（2~24 个字，中文/字母/数字/_/-）：")
+        username, ok = QInputDialog.getText(self, "新建作者账号", "登录账号（2~24 个字，中文/字母/数字/_/-）：")
         if not ok or not username.strip():
             return
-        display, ok = QInputDialog.getText(self, "新建作者账号", "用户名 / 署名（显示的名字）：", text=username.strip())
+        display, ok = QInputDialog.getText(
+            self, "新建作者账号", f"昵称（最多 {MAX_NICKNAME} 个字符，{DEFAULT_HINT}）",
+            text=nickname("", username=username.strip()))
         if not ok:
+            return
+        try:
+            display = nickname(display, username=username.strip())
+        except NicknameError as exc:
+            QMessageBox.warning(self, "昵称不符合要求", str(exc))
             return
         pwd, ok = QInputDialog.getText(self, "新建作者账号", "初始密码（至少 6 位，请自行交给用户）：",
                                        QLineEdit.Password)
@@ -4658,7 +4710,7 @@ class AdminPage(QWidget):
             return
         try:
             self.w.api.post("/api/admin/users", {"username": username.strip(),
-                                                  "display_name": display.strip(),
+                                                  "display_name": display,
                                                   "password": pwd, "can_upload": True})
             self.w.statusBar().showMessage("作者账号建好了：" + username.strip(), 4000)
             self.refresh()
@@ -4671,13 +4723,18 @@ class AdminPage(QWidget):
             QMessageBox.information(self, "先选一行", "先在表里选中一个用户。")
             return
         uid = int(table.item(row, 0).text())
-        name, ok = QInputDialog.getText(self, "改用户名", "新的用户名：",
-                                         text=table.item(row, 2).text())
-        if not ok or not name.strip():
+        current = table.item(row, 2).data(Qt.UserRole)
+        name, ok = QInputDialog.getText(self, "改昵称", f"新昵称（1～{MAX_NICKNAME} 个字符）", text=current)
+        if not ok:
             return
         try:
-            self.w.api.post(f"/api/admin/users/{uid}/edit", {"display_name": name.strip()})
+            name = nickname(name, current=current)
+            if name == current:
+                return
+            self.w.api.post(f"/api/admin/users/{uid}/edit", {"display_name": name})
             self.refresh()
+        except NicknameError as exc:
+            QMessageBox.warning(self, "昵称不符合要求", str(exc))
         except ApiError as exc:
             QMessageBox.warning(self, "改不了", exc.message)
 
@@ -4793,7 +4850,7 @@ class AdminPage(QWidget):
             QMessageBox.information(self, "先选一行", "先在表里选中一个用户。")
             return
         uid = int(table.item(row, 0).text())
-        name = table.item(row, 2).text()
+        name = table.item(row, 2).data(Qt.UserRole)
         verb = "设为星冕赞助者" if on else "取消赞助者"
         prompt = f"{verb}：{name}？\n这只是一个荣誉称号，没有会员/付费特权。"
         if QMessageBox.question(self, verb, literal_text(prompt)) != QMessageBox.Yes:
@@ -5109,10 +5166,11 @@ class LoginDialog(QDialog):
         form.setSpacing(8)
         self.setup_username = QLineEdit()
         self.setup_display = QLineEdit()
+        self.setup_display.setPlaceholderText(DEFAULT_HINT)
         self.setup_password = QLineEdit()
         self.setup_password.setEchoMode(QLineEdit.Password)
         form.addRow("管理员登录账号", self.setup_username)
-        form.addRow("用户名（显示的名字）", self.setup_display)
+        form.addRow(f"昵称（最多 {MAX_NICKNAME} 个字符）", self.setup_display)
         form.addRow("密码（至少 6 位）", self.setup_password)
         root.addLayout(form)
 
@@ -5122,11 +5180,15 @@ class LoginDialog(QDialog):
 
     def _do_setup(self) -> None:
         try:
-            r = self.w.api.setup_admin(self.setup_username.text().strip(),
-                                       self.setup_display.text().strip(),
-                                       self.setup_password.text())
+            username = self.setup_username.text().strip()
+            raw = self.setup_display.text().strip()
+            display = nickname(raw) if raw else ""
+            r = self.w.api.setup_admin(username, display, self.setup_password.text())
             self.user = r["user"]
             self.accept()
+        except NicknameError as exc:
+            self._show_err(str(exc))
+            self.setup_display.setFocus()
         except ApiError as exc:
             self._show_err(exc.message)
 
@@ -5165,17 +5227,17 @@ class LoginDialog(QDialog):
         v = QVBoxLayout(w)
         v.setContentsMargins(14, 16, 14, 14)
         v.setSpacing(8)
-        v.addWidget(lbl("注册只要用户名和密码，不要邀请码。上传资格要另外在「投稿」页填上传邀请码。",
+        v.addWidget(lbl("注册只要登录账号和密码，不要邀请码。上传资格要另外在「投稿」页填上传邀请码。",
                         "muted", wrap=True))
         form = QFormLayout()
         form.setSpacing(8)
         self.reg_username = QLineEdit()
         self.reg_display = QLineEdit()
-        self.reg_display.setMaxLength(24)
+        self.reg_display.setPlaceholderText(DEFAULT_HINT)
         self.reg_password = QLineEdit()
         self.reg_password.setEchoMode(QLineEdit.Password)
         form.addRow("登录账号", self.reg_username)
-        form.addRow("用户名（显示的名字）", self.reg_display)
+        form.addRow(f"昵称（最多 {MAX_NICKNAME} 个字符）", self.reg_display)
         form.addRow("密码（至少 6 位）", self.reg_password)
         v.addLayout(form)
         v.addWidget(button("注册", "gold", self._do_register))
@@ -5184,10 +5246,14 @@ class LoginDialog(QDialog):
 
     def _do_register(self) -> None:
         try:
-            r = self.w.api.register(self.reg_username.text().strip(),
-                                    self.reg_display.text().strip(),
-                                    self.reg_password.text())
+            username = self.reg_username.text().strip()
+            raw = self.reg_display.text().strip()
+            display = nickname(raw) if raw else ""
+            r = self.w.api.register(username, display, self.reg_password.text())
             self.user = r["user"]
             self.accept()
+        except NicknameError as exc:
+            self._show_err(str(exc))
+            self.reg_display.setFocus()
         except ApiError as exc:
             self._show_err(exc.message)

@@ -18,6 +18,7 @@ from typing import Any
 
 from . import personal
 from .kinds import kind_label
+from .nicknames import NicknameError, nickname
 from .permissions import can_edit_blueprint, is_admin, level_of
 from .product_data import GROUP_ORDER, PRODUCT_TO_GROUP
 
@@ -504,6 +505,7 @@ class Store:
             level = 1  # 老调用方式：建 role=admin 的默认就是天尊
         role = "admin" if is_admin({"level": level}) else "member"
         try:
+            display_name = nickname(display_name, username=username)
             with self.conn() as c:
                 if require_empty:
                     c.execute("BEGIN IMMEDIATE")
@@ -513,11 +515,13 @@ class Store:
                     "INSERT INTO users (username, display_name, password_hash, role,"
                     " can_upload, created_at, level, is_author)"
                     " VALUES (?,?,?,?,?,?,?,?)",
-                    (username, display_name or username, password_hash, role,
+                    (username, display_name, password_hash, role,
                      1 if (can_upload or level == 1) else 0, _now(),
                      int(level), 1 if is_author else 0),
                 )
                 return int(cur.lastrowid)
+        except NicknameError as exc:
+            raise StoreError(str(exc)) from exc
         except sqlite3.IntegrityError as exc:
             raise StoreError("这个名字已经有人用了，换一个。") from exc
 
@@ -593,6 +597,17 @@ class Store:
         sets = []
         args: list[Any] = []
         for k, v in fields.items():
+            if k == "display_name":
+                row = c.execute("SELECT display_name,username FROM users WHERE id=?", (user_id,)).fetchone()
+                if not row:
+                    raise StoreError("没有这个用户。")
+                current = row["display_name"] or row["username"]
+                try:
+                    v = nickname(v, current=current)
+                except NicknameError as exc:
+                    raise StoreError(str(exc)) from exc
+                if v == current:
+                    continue  # 旧客户端保存签名时可能原样带回超过 8 字的昵称。
             if k in allowed:
                 sets.append(f"{k}=?")
                 args.append(v)

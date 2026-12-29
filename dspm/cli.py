@@ -12,6 +12,7 @@ from pathlib import Path
 from . import __version__, auth, paths, sync
 from .config import DEFAULT_PORT, get_data_dir
 from .migrate import MigrationError, migrate_with_undo
+from .nicknames import DEFAULT_HINT, MAX_NICKNAME
 from .server import USERNAME_RE, serve
 from .store import Store, StoreError
 
@@ -54,7 +55,7 @@ def cmd_init_admin(args) -> int:
     first = store.count_users() == 0
     try:
         uid = store.create_user(username, auth.hash_password(password),
-                                args.display_name or username, role="admin",
+                                args.display_name or "", role="admin",
                                 level=1 if first else 2, require_empty=first)
     except StoreError as exc:
         print(str(exc), file=sys.stderr)
@@ -175,7 +176,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("init-admin", help="建一个管理员")
     sp.add_argument("--username")
     sp.add_argument("--password")
-    sp.add_argument("--display-name")
+    sp.add_argument("--display-name", help=f"昵称，最多 {MAX_NICKNAME} 个字符。{DEFAULT_HINT}。")
     sp.add_argument("--data-dir", default=None)
     sp.set_defaults(func=cmd_init_admin)
 

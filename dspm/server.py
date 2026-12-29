@@ -318,7 +318,6 @@ def _int_arg(args: dict, name: str, default=None):
 def api_register(app: App, req: dict):
     b = req["body"]
     username = str(b.get("username", "")).strip()
-    display = str(b.get("display_name", "")).strip() or username
     password = b.get("password", "")
     if not isinstance(password, str):
         raise ApiError(400, "密码须为文本。")
@@ -326,12 +325,13 @@ def api_register(app: App, req: dict):
         raise ApiError(400, "用户名要 2~24 个字，只能用中文、字母、数字、_ 和 -。")
     if len(password) < 6:
         raise ApiError(400, "密码至少 6 位。")
-    if len(display) > 24:
-        raise ApiError(400, "显示名太长了（最多 24 个字）。")
     if not app.store.count_users():
         raise ApiError(409, "请先完成管理员初始化。")
     # 注册不需要邀请码；上传资格要另外填管理员发的上传邀请码。
-    uid = app.store.create_user(username, auth.hash_password(password), display)
+    try:
+        uid = app.store.create_user(username, auth.hash_password(password), b.get("display_name", ""))
+    except StoreError as exc:
+        raise ApiError(400, str(exc)) from exc
     token = auth.new_session_token()
     app.store.create_session(uid, token, login=True, activate=app.local_enabled)
     app.store.audit(uid, "register", "open registration")
@@ -364,7 +364,6 @@ def api_setup(app: App, req: dict):
         raise ApiError(400, "已经初始化过了，直接登录。")
     b = req["body"]
     username = str(b.get("username", "")).strip()
-    display = str(b.get("display_name", "")).strip() or username
     password = b.get("password", "")
     if not isinstance(password, str):
         raise ApiError(400, "密码须为文本。")
@@ -373,7 +372,7 @@ def api_setup(app: App, req: dict):
     if len(password) < 6:
         raise ApiError(400, "密码至少 6 位。")
     try:
-        uid = app.store.create_user(username, auth.hash_password(password), display[:24],
+        uid = app.store.create_user(username, auth.hash_password(password), b.get("display_name", ""),
                                     role="admin", level=1, require_empty=True)
     except StoreError as exc:
         raise ApiError(400, str(exc)) from exc
@@ -412,10 +411,7 @@ def api_account_profile(app: App, req: dict):
     b = req["body"]
     fields: dict = {}
     if "display_name" in b:
-        display = str(b.get("display_name", "")).strip()
-        if not display or len(display) > 24:
-            raise ApiError(400, "用户名要 1~24 个字。")
-        fields["display_name"] = display
+        fields["display_name"] = b["display_name"]
     if "bio" in b:
         fields["bio"] = str(b.get("bio") or "").strip()[:300]
     if "bilibili_uid" in b:
@@ -424,7 +420,10 @@ def api_account_profile(app: App, req: dict):
             raise ApiError(400, "B 站 UID 只能填纯数字（只要 UID，别的地址不让写）。")
         fields["bilibili_uid"] = buid
     if fields:
-        app.store.update_user(u["id"], **fields)
+        try:
+            app.store.update_user(u["id"], **fields)
+        except StoreError as exc:
+            raise ApiError(400, str(exc)) from exc
     app.store.audit(u["id"], "profile", ",".join(fields))
     return {"user": public_user(app.store.get_user(u["id"]))}
 
@@ -641,7 +640,7 @@ def api_blueprint_detail(app: App, req: dict, id: str):
         raise ApiError(404, "这张蓝图已经下架了。")
     bp["preview"] = app.store.get_previews([bp["id"]]).get(bp["id"], "")
     bp["latest_version_id"] = app.store.latest_version(bp["id"])
-    if viewer:
+    if viewer and permissions.level_of(req["user"]) != 6:
         bp.update(personal.detail_state(app.store, viewer, bp["id"]))
     return {"blueprint": bp}
 
@@ -663,22 +662,44 @@ def _personal_id(value):
     return value
 
 
+def _personal_writer(req: dict) -> int:
+    # 后台请求可能晚于账号切换。账号始终由会话决定，旧窗口的写入直接丢弃。
+    uid = _require_user(req)["id"]
+    expected = req.get("body", {}).get("expected_user_id", uid)
+    if type(expected) is not int or expected != uid:
+        raise ApiError(409, "账号已切换，请重新操作。")
+    return uid
+
+
 @route("POST", r"/api/me/favorites")
 def api_favorite(app: App, req: dict):
-    uid = _require_user(req)["id"]
+    uid = _personal_writer(req)
     bid = _personal_id(req["body"].get("blueprint_id"))
     on = req["body"].get("on")
     if type(on) is not bool:
         raise ApiError(400, "请指定是否收藏。")
-    saved = personal.favorite(app.store, uid, bid, on)
+    try:
+        saved = personal.favorite(app.store, uid, bid, on)
+    except personal.FavoritesPaused as exc:
+        raise ApiError(409, str(exc)) from exc
     if on and not saved:
         raise ApiError(404, "找不到可收藏的蓝图。")
     return {"favorited": saved}
 
 
+@route("POST", r"/api/me/favorites/enabled")
+def api_favorites_enabled(app: App, req: dict):
+    uid = _personal_writer(req)
+    enabled = req["body"].get("enabled")
+    if type(enabled) is not bool:
+        raise ApiError(400, "请指定是否允许新增收藏。")
+    personal.set_favorites_enabled(app.store, uid, enabled)
+    return {"favorites_enabled": enabled}
+
+
 @route("POST", r"/api/me/history/recording")
 def api_recording(app: App, req: dict):
-    uid = _require_user(req)["id"]
+    uid = _personal_writer(req)
     enabled = req["body"].get("enabled")
     if type(enabled) is not bool:
         raise ApiError(400, "请指定是否记录浏览。")
@@ -688,23 +709,20 @@ def api_recording(app: App, req: dict):
 
 @route("POST", r"/api/me/history")
 def api_record_visit(app: App, req: dict):
-    uid = _require_user(req)["id"]
-    # 桌面后台队列中的旧请求可能晚于账号切换。身份始终由会话决定。
-    if req["body"].get("expected_user_id", uid) != uid:
-        raise ApiError(409, "账号已切换，忽略原账号的浏览记录。")
+    uid = _personal_writer(req)
     bid = _personal_id(req["body"].get("blueprint_id"))
     return {"recorded": personal.record_visit(app.store, uid, bid)}
 
 
 @route("DELETE", r"/api/me/history/(?P<id>[0-9]{1,19})")
 def api_history_remove(app: App, req: dict, id: str):
-    uid = _require_user(req)["id"]
+    uid = _personal_writer(req)
     return {"removed": personal.forget(app.store, uid, _personal_id(int(id)))}
 
 
 @route("DELETE", r"/api/me/history")
 def api_history_clear(app: App, req: dict):
-    uid = _require_user(req)["id"]
+    uid = _personal_writer(req)
     if req["body"].get("confirm") is not True:
         raise ApiError(400, "请先确认清空本账号的浏览记录。")
     return {"removed": personal.forget(app.store, uid)}
@@ -1269,7 +1287,6 @@ def api_admin_user_create(app: App, req: dict):
     u = _require_admin(req)
     b = req["body"]
     username = str(b.get("username", "")).strip()
-    display = str(b.get("display_name", "")).strip() or username
     password = b.get("password", "")
     if not isinstance(password, str):
         raise ApiError(400, "密码须为文本。")
@@ -1278,7 +1295,7 @@ def api_admin_user_create(app: App, req: dict):
     if len(password) < 6:
         raise ApiError(400, "密码至少 6 位。")
     try:
-        uid = app.store.create_user(username, auth.hash_password(password), display[:24],
+        uid = app.store.create_user(username, auth.hash_password(password), b.get("display_name", ""),
                                     can_upload=int(_flag(b.get("can_upload", False))),
                                     level=5)
     except StoreError as exc:
@@ -1298,19 +1315,19 @@ def api_admin_user_edit(app: App, req: dict, id: str):
     b = req["body"]
     fields: dict = {}
     if "display_name" in b:
-        display = str(b.get("display_name") or "").strip()
-        if not display or len(display) > 24:
-            raise ApiError(400, "显示名要 1~24 个字。")
-        fields["display_name"] = display
+        fields["display_name"] = b["display_name"]
     if "can_upload" in b:
         fields["can_upload"] = int(_flag(b["can_upload"]))
-    if b.get("password"):
-        pwd = b["password"]
-        if not isinstance(pwd, str) or len(pwd) < 6:
-            raise ApiError(400, "密码至少 6 位。")
-        app.store.set_password_hash(int(id), auth.hash_password(pwd), keep_token="", profile=fields)
-    elif fields:
-        app.store.update_user(int(id), **fields)
+    try:
+        if b.get("password"):
+            pwd = b["password"]
+            if not isinstance(pwd, str) or len(pwd) < 6:
+                raise ApiError(400, "密码至少 6 位。")
+            app.store.set_password_hash(int(id), auth.hash_password(pwd), keep_token="", profile=fields)
+        elif fields:
+            app.store.update_user(int(id), **fields)
+    except StoreError as exc:
+        raise ApiError(400, str(exc)) from exc
     app.store.audit(u["id"], "admin_edit_user", f"uid={id}")
     return {"user": public_user(app.store.get_user(int(id)))}
 

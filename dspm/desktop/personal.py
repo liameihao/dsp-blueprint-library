@@ -126,7 +126,8 @@ class CompareButton(QPushButton):
 
 def set_favorite(window, bp, success):
     api = window.api
-    data = {"blueprint_id": bp["id"], "on": not bp.get("favorited")}
+    data = {"blueprint_id": bp["id"], "on": not bp.get("favorited"),
+            "expected_user_id": window.user["id"]}
     run_operation(window, "更新收藏", "正在保存到当前账号…",
                   lambda _: api.post("/api/me/favorites", data), success)
 
@@ -180,8 +181,11 @@ class PersonalPage(QWidget):
         layout.addLayout(filters)
 
         options = QHBoxLayout()
+        self.allow_favorites = QCheckBox("允许新增收藏")
+        self.allow_favorites.clicked.connect(self._set_preference)
+        options.addWidget(self.allow_favorites)
         self.recording = QCheckBox("记录浏览历史")
-        self.recording.clicked.connect(self._set_recording)
+        self.recording.clicked.connect(self._set_preference)
         options.addWidget(self.recording)
         self.note = lbl("", "muted", wrap=True)
         options.addWidget(self.note, 1)
@@ -231,6 +235,7 @@ class PersonalPage(QWidget):
         self.history = False
         self.tabs[0].setChecked(True)
         self.tabs[1].setChecked(False)
+        self.allow_favorites.setChecked(False)
         self.recording.setChecked(False)
         self.page = 1
         self.search.setText("")  # clear() 会把上一账号的关键词留在撤销栈中。
@@ -255,8 +260,8 @@ class PersonalPage(QWidget):
 
     def _prepare(self):
         self.count.clear()
-        self.note.setText("" if self.history else "收藏不扣积分，也不会自动订阅或下载蓝图。")
-        for w in (self.prev, self.next, self.page_label, self.recording, self.clear_button):
+        self.note.clear()
+        for w in (self.prev, self.next, self.page_label, self.allow_favorites, self.recording, self.clear_button):
             w.hide()
 
     def refresh(self, origin=None):
@@ -296,16 +301,25 @@ class PersonalPage(QWidget):
         self.scroll.setEnabled(True)
         self.page = data["page"]
         self.count.setText(f"共 {data['total']} 张")
+        self.allow_favorites.setChecked(data.get("favorites_enabled", True))
         if self.history:
             self.recording.setChecked(data["history_enabled"])
             self.recording.show()
             self.clear_button.show()
-            self.note.setText(f"开启后保留最近 {data['history_limit']} 张，重复浏览会置顶。关闭后保留已有记录。")
+            if data["history_enabled"]:
+                self.note.setText(f"只记录主动打开的详情，保留最近 {data['history_limit']} 张不同蓝图。重复浏览会置顶。")
+            else:
+                self.note.setText("已暂停记录。已有历史仍可查看、逐条移除或清空。")
+        else:
+            self.allow_favorites.show()
+            self.note.setText("手动收藏不扣积分，也不会自动订阅或下载。关闭后仍可查看和取消已有收藏。")
         if not data["items"]:
             if self.kind.currentData() or self.search.text().strip():
                 self._message("没有符合条件的蓝图。", "清除筛选", self._reset_filters)
             else:
-                text = "暂无浏览记录。" if self.history else "还没有收藏。在详情页点「收藏」即可加入。"
+                text = "暂无浏览记录。" if self.history else "还没有收藏。"
+                if not self.history and self.allow_favorites.isChecked():
+                    text += "在详情页点「收藏」即可加入。"
                 self._message(text, "去蓝图广场", lambda: self.w.show_page("catalog"))
             return
         host = QWidget()
@@ -355,30 +369,36 @@ class PersonalPage(QWidget):
         compare = CompareButton(self.w.comparison, item)
         save = button("取消收藏" if item["favorited"] else "收藏", "ghost",
                       lambda: set_favorite(self.w, item, self._updated))
+        if not item["favorited"] and not self.allow_favorites.isChecked():
+            save.setEnabled(False)
+            save.setToolTip("已暂停新增收藏，可在「我的收藏」中开启。")
         for action in (compare, save):
             action.setMinimumWidth(92)
             row.addWidget(action)
         if self.history:
-            api = self.w.api
+            api, uid = self.w.api, self.w.user["id"]
             row.addWidget(button("移除", "link", lambda: run_operation(
                 self.w, "移除记录", "正在移除这条浏览记录…",
-                lambda _: api.delete(f"/api/me/history/{bid}"), self._updated)))
+                lambda _: api.delete(f"/api/me/history/{bid}", {"expected_user_id": uid}), self._updated)))
         return card
 
     def _updated(self, _):
         self.refresh(ReturnPoint.capture(self.w))
 
-    def _set_recording(self, enabled):
+    def _set_preference(self, enabled):
         # 服务端确认后再更新，失败时保留原来的开关状态。
-        self.recording.setChecked(not enabled)
+        toggle = self.recording if self.history else self.allow_favorites
+        toggle.setChecked(not enabled)
+        path = "/api/me/history/recording" if self.history else "/api/me/favorites/enabled"
+        data = {"enabled": enabled, "expected_user_id": self.w.user["id"]}
         api = self.w.api
-        run_operation(self.w, "浏览历史", "正在保存记录偏好…",
-                      lambda _: api.post("/api/me/history/recording", {"enabled": enabled}), self._updated)
+        run_operation(self.w, toggle.text(), "正在保存当前账号的偏好…",
+                      lambda _: api.post(path, data), self._updated)
 
     def _clear(self):
         if QMessageBox.question(self, "清空浏览历史", "要删除本账号的全部浏览记录吗？包括筛选外的记录。此操作无法撤销。",
                                 QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
             return
-        api = self.w.api
+        api, uid = self.w.api, self.w.user["id"]
         run_operation(self.w, "清空浏览历史", "正在清空当前账号的记录…",
-                      lambda _: api.delete("/api/me/history", {"confirm": True}), self._updated)
+                      lambda _: api.delete("/api/me/history", {"confirm": True, "expected_user_id": uid}), self._updated)

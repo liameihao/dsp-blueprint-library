@@ -84,9 +84,11 @@ class PersonalUiTest(unittest.TestCase):
 
     def test_favorite_from_paid_detail_without_subscription(self):
         self.perform(self.win.open_detail, self.a)
+        self.assertEqual(self.ids(), [self.a])
+        self.assertEqual(self.ids("favorites"), [])
         self.perform(self.win.detail_page.favorite_button.click)
         self.assertEqual(self.ids("favorites"), [self.a])
-        self.assertEqual(self.ids(), [])
+        self.assertEqual(self.ids(), [self.a])
         self.assertEqual(self.db.get_wallet(self.uid)["points"], 10)
         self.assertFalse(self.db.is_subscribed(self.uid, self.a))
         self.assertEqual(self.db.get_blueprint(self.a)["use_count"], 0)
@@ -95,12 +97,33 @@ class PersonalUiTest(unittest.TestCase):
         self.assertEqual(self.ids("favorites"), [])
         self.assertFalse(self.buttons("查看"))
 
+    def test_favorite_switch_pauses_additions_only(self):
+        self.perform(self.win.open_detail, self.a)
+        self.perform(self.win.detail_page.favorite_button.click)
+        self.perform(self.win.show_page, "personal")
+        self.assertTrue(self.page.allow_favorites.isChecked())
+        self.perform(self.page.allow_favorites.click)
+        self.assertFalse(self.page.allow_favorites.isChecked())
+        self.assertEqual(self.ids("favorites"), [self.a])
+        self.perform(self.win.open_detail, self.b)
+        self.assertFalse(self.win.detail_page.favorite_button.isEnabled())
+        self.perform(self.win.detail_page.back_button.click)
+        self.perform(self.page.tabs[1].click)
+        self.assertTrue(self.page.recording.isChecked())
+        self.assertEqual(self.ids(), [self.b, self.a])
+        self.assertFalse(self.buttons("收藏")[0].isEnabled())
+        self.perform(self.buttons("取消收藏")[0].click)
+        self.assertEqual(self.ids("favorites"), [])
+        self.perform(self.page.tabs[0].click)
+        self.perform(self.page.allow_favorites.click)
+        self.perform(self.win.open_detail, self.b)
+        self.assertTrue(self.win.detail_page.favorite_button.isEnabled())
+        self.assertEqual(self.ids("favorites"), [])
+
     def test_history_records_only_explicit_opens_and_confirms_clear(self):
         page = self.page
         self.perform(self.win.show_page, "personal")
         self.perform(page.tabs[1].click)
-        self.assertFalse(page.recording.isChecked())
-        self.perform(page.recording.click)
         self.assertTrue(page.recording.isChecked())
         self.perform(self.win.open_detail, self.a)
         self.perform(self.win.open_detail, self.b)
@@ -125,6 +148,10 @@ class PersonalUiTest(unittest.TestCase):
             self.perform(page.clear_button.click)
         self.assertEqual(self.ids(), [])
         self.assertFalse(self.buttons("查看"))
+        self.perform(page.recording.click)
+        self.assertTrue(page.recording.isChecked())
+        self.perform(self.win.open_detail, self.b)
+        self.assertEqual(self.ids(), [self.b])
 
     def test_delayed_write_allows_navigation_and_precedes_clear(self):
         from dspm.personal import set_recording

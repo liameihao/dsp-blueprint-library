@@ -16,6 +16,7 @@ from contextlib import closing, contextmanager
 from pathlib import Path, PurePath
 from time import monotonic
 
+from . import personal
 from .bpcheck import MAX_TEXT_BYTES
 from .kinds import KIND_EXT
 from .originals import validate_original
@@ -265,6 +266,10 @@ def restore_backup(archive, destination, *, progress=None) -> dict:
                 (stage / name).write_bytes(data)
                 if progress:
                     progress(i, len(files))
+        # 历史及其开关从不进入 ZIP。仅在校验后的暂存副本写入保守的本机初值。
+        with closing(sqlite3.connect(stage / _DB)) as db, db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            personal.pause_restored_history(db)
         _require_empty(dest)
         if os.name == "nt" and dest.exists():
             dest.rmdir()  # Windows 不能用 rename 覆盖一个空目录。

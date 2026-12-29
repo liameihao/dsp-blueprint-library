@@ -46,9 +46,11 @@ class ReturnPoint:
             point.identity = page.bp_id
         elif key == "profile":
             point.identity = page.uid
-        if hasattr(page, "scroll"):
-            point.offset = page.scroll.verticalScrollBar().value()
-            tabs = page.scroll.widget()
+        # 设置和商城没有 scroll 属性，page.scroll 取到的是 QWidget.scroll 方法。
+        scroll = page.findChild(QScrollArea)
+        if scroll is not None:
+            point.offset = scroll.verticalScrollBar().value()
+            tabs = scroll.widget()
             if isinstance(tabs, QTabWidget):
                 point.tab = tabs.currentIndex()
                 point.label = tabs.tabText(point.tab)
@@ -58,10 +60,11 @@ class ReturnPoint:
         return point
 
     def restore(self, page):
-        if not hasattr(page, "scroll"):
+        scroll = page.findChild(QScrollArea)
+        if scroll is None:
             return
-        page.scroll.verticalScrollBar().setValue(self.offset)
-        tabs = page.scroll.widget()
+        scroll.verticalScrollBar().setValue(self.offset)
+        tabs = scroll.widget()
         if isinstance(tabs, QTabWidget):
             inner = _inner_scroll(tabs)
             if inner is not None:

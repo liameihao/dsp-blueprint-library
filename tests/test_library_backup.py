@@ -128,7 +128,7 @@ class LibraryBackupTest(unittest.TestCase):
         restore_backup(self.archive, self.dest)
         restored = Store(self.dest / "dspm.db")
         self.assertEqual(personal.detail_state(restored, self.uid, bid),
-                         {"favorited": True, "history_enabled": False})
+                         {"favorited": True, "history_enabled": False, "favorites_enabled": True})
         self.assertEqual(personal.list_personal(restored, self.uid, history=True)["total"], 0)
         self.assertEqual(personal.list_personal(self.store, self.uid, history=True)["total"], 1)
 
@@ -136,12 +136,28 @@ class LibraryBackupTest(unittest.TestCase):
         originals = self.import_samples()
         with self.store.conn() as db:
             db.execute("DROP TABLE IF EXISTS user_favorites")
+            db.execute("DROP TABLE IF EXISTS user_favorite_pauses")
             db.execute("DROP TABLE IF EXISTS blueprint_history")
         create_backup(self.data, self.archive)
         restore_backup(self.archive, self.dest)
-        self.assertEqual(Store(self.dest / "dspm.db").list_blueprints()["total"], len(originals))
+        restored = Store(self.dest / "dspm.db")
+        self.assertEqual(restored.list_blueprints()["total"], len(originals))
+        bid = restored.list_blueprints()["items"][0]["id"]
+        self.assertFalse(personal.record_visit(restored, self.uid, bid))
+        self.assertTrue(personal.favorite(restored, self.uid, bid, True))
         for name, content in originals.items():
             self.assertEqual((self.dest / name).read_bytes(), content)
+
+    def test_failed_history_initialization_does_not_publish_restored_library(self):
+        create_backup(self.data, self.archive)
+        self.dest.mkdir()
+        with patch.object(personal, "pause_restored_history", side_effect=sqlite3.OperationalError("disk full")):
+            with self.assertRaises(BackupError):
+                restore_backup(self.archive, self.dest)
+        self.assertFalse(list(self.dest.iterdir()))
+        self.assertFalse(list(self.root.glob(".dspm-*")))
+        restore_backup(self.archive, self.dest)
+        self.assertEqual(Store(self.dest / "dspm.db").get_setting(f"record_history:{self.uid}"), "0")
 
     def test_sqlite_uri_keeps_windows_unc_paths_out_of_authority(self):
         unc = PureWindowsPath(r"\\homepc\share\DSP #1%\dspm.db")

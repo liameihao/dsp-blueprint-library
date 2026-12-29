@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 
 HISTORY_LIMIT = 100
+_HISTORY_PREFIX = "record_history:"
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS user_favorites (
@@ -14,6 +15,9 @@ CREATE TABLE IF NOT EXISTS user_favorites (
     PRIMARY KEY (user_id, blueprint_id)
 );
 CREATE INDEX IF NOT EXISTS idx_favorites_latest ON user_favorites(user_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS user_favorite_pauses (
+    user_id INTEGER PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS blueprint_history (
     user_id INTEGER NOT NULL,
     blueprint_id INTEGER NOT NULL,
@@ -24,25 +28,47 @@ CREATE INDEX IF NOT EXISTS idx_history_latest ON blueprint_history(user_id, crea
 """
 
 
-def _history_key(uid: int) -> str:
-    # 与其他本机偏好一起从便携备份移除，恢复副本后重新选择是否记录。
-    return f"record_history:{uid}"
+class FavoritesPaused(Exception):
+    """用户暂停了新增收藏，已有收藏仍可查看或取消。"""
 
 
-def _enabled(c, uid: int) -> bool:
-    return c.execute("SELECT 1 FROM settings WHERE key=? AND value='1'",
-                     (_history_key(uid),)).fetchone() is not None
+def _recording_enabled(c, uid: int) -> bool:
+    # 仅缺少设置时使用新默认值。旧版的 '0' 和无法识别的暂停值都不改写。
+    row = c.execute("SELECT value FROM settings WHERE key=?", (f"{_HISTORY_PREFIX}{uid}",)).fetchone()
+    return row is None or row[0] == "1"
+
+
+def _favorites_enabled(c, uid: int) -> bool:
+    return c.execute("SELECT 1 FROM user_favorite_pauses WHERE user_id=?", (uid,)).fetchone() is None
+
+
+def _preferences(c, uid: int) -> dict:
+    return {"history_enabled": _recording_enabled(c, uid), "favorites_enabled": _favorites_enabled(c, uid)}
 
 
 def detail_state(store, uid: int, bid: int) -> dict:
     with store.conn() as c:
         saved = c.execute("SELECT 1 FROM user_favorites WHERE user_id=? AND blueprint_id=?",
                           (uid, bid)).fetchone()
-        return {"favorited": bool(saved), "history_enabled": _enabled(c, uid)}
+        return {"favorited": bool(saved), **_preferences(c, uid)}
 
 
 def set_recording(store, uid: int, enabled: bool) -> None:
-    store.set_setting(_history_key(uid), "1" if enabled else "0")
+    store.set_setting(f"{_HISTORY_PREFIX}{uid}", "1" if enabled else "0")
+
+
+def pause_restored_history(c) -> None:
+    """便携备份不含本机历史偏好。恢复时仅暂停原有账号，新建账号仍按默认值。"""
+    c.execute("INSERT INTO settings(key,value) SELECT ? || id, '0' FROM users", (_HISTORY_PREFIX,))
+
+
+def set_favorites_enabled(store, uid: int, enabled: bool) -> None:
+    # 只保存主动暂停的账号。这个选择和收藏一起迁移，不写入本机历史偏好。
+    with store.conn() as c:
+        if enabled:
+            c.execute("DELETE FROM user_favorite_pauses WHERE user_id=?", (uid,))
+        else:
+            c.execute("INSERT OR IGNORE INTO user_favorite_pauses(user_id) VALUES (?)", (uid,))
 
 
 def favorite(store, uid: int, bid: int, on: bool) -> bool:
@@ -51,6 +77,9 @@ def favorite(store, uid: int, bid: int, on: bool) -> bool:
         if not on:
             c.execute("DELETE FROM user_favorites WHERE user_id=? AND blueprint_id=?", (uid, bid))
             return False
+        c.execute("BEGIN IMMEDIATE")
+        if not _favorites_enabled(c, uid):
+            raise FavoritesPaused("已暂停新增收藏，请在「收藏与历史 → 我的收藏」中开启。")
         c.execute("""INSERT OR IGNORE INTO user_favorites(user_id,blueprint_id,created_at)
                      SELECT ?,id,? FROM blueprints WHERE id=? AND status='published'""",
                   (uid, int(time.time()), bid))
@@ -63,10 +92,14 @@ def record_visit(store, uid: int, bid: int) -> bool:
     """只记录已启用账号的已上架蓝图。重复访问置顶，同秒访问按写入次序排序。"""
     with store.conn() as c:
         c.execute("PRAGMA busy_timeout=250")
+        # 在同一写事务内复核偏好，丢弃暂停前已排队但尚未写入的访问。
+        c.execute("BEGIN IMMEDIATE")
+        if not _recording_enabled(c, uid):
+            return False
         cur = c.execute("""INSERT OR REPLACE INTO blueprint_history(user_id,blueprint_id,created_at)
                            SELECT ?,id,? FROM blueprints WHERE id=? AND status='published'
-                           AND EXISTS (SELECT 1 FROM settings WHERE key=? AND value='1')""",
-                        (uid, int(time.time()), bid, _history_key(uid)))
+                           AND EXISTS (SELECT 1 FROM users WHERE id=?)""",
+                        (uid, int(time.time()), bid, uid))
         if not cur.rowcount:
             return False
         c.execute("""DELETE FROM blueprint_history WHERE user_id=? AND rowid IN (
@@ -112,4 +145,4 @@ def list_personal(store, uid: int, *, history: bool, page: int = 1, page_size: i
                          [*args, size, (page - 1) * size]).fetchall()
         return {"items": [dict(row, favorited=bool(row["favorited"])) for row in rows],
                 "total": total, "page": page, "pages": pages, "page_size": size,
-                "history_enabled": _enabled(c, uid), "history_limit": HISTORY_LIMIT}
+                "history_limit": HISTORY_LIMIT, **_preferences(c, uid)}
