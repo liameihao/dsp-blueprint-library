@@ -26,6 +26,7 @@ from dspm.desktop.theme import apply_theme
 from dspm.desktop.widgets import BlueprintCard
 from dspm.server import create_server
 
+SAMPLE_NAME = "星海蓝图测试一号"
 BILI_UID = "999999999999999"
 URL = "https://space.bilibili.com/" + BILI_UID
 
@@ -115,7 +116,9 @@ def exercise(window, uid, output, shell_links, checks):
     def ready(page):
         deadline = time.monotonic() + 12
         while time.monotonic() < deadline:
-            QTest.qWait(25)
+            # 等待回环 HTTP 时让出执行权，避免 Qt 等待函数占住后台 Python 线程。
+            QApplication.processEvents()
+            time.sleep(0.005)
             require(not dialogs, f"Unexpected dialog: {dialogs}")
             if (window.stack.currentWidget() is page
                     and not getattr(getattr(page, "request", None), "loading", False)):
@@ -156,6 +159,14 @@ def exercise(window, uid, output, shell_links, checks):
     cards = catalog.scroll.widget().findChildren(BlueprintCard)
     require(catalog.width() == 916 and len(cards) == 3
             and catalog.scroll.horizontalScrollBar().maximum() == 0, "Small window layout")
+    require(len({c.y() for c in cards}) == 1, "Expected one row with three cards")
+    sidebar = window.sidebar
+    badge = sidebar.sponsor_badge
+    require(sidebar.uname.text() == SAMPLE_NAME and badge.isVisible()
+            and sidebar.uname.geometry().bottom() < badge.y()
+            and badge.width() >= badge.sizeHint().width()
+            and sidebar.contentsRect().contains(badge.geometry()), "Clipped name or sponsor badge")
+    checks.append("eight-character-name-and-badge")
     click(cards[0])
     ready(window.detail_page)
     click("查看作者主页")
@@ -206,14 +217,13 @@ def run_ui(data, args, checks):
     thread.start()
     try:
         api = ApiClient(f"http://127.0.0.1:{server.server_port}", desktop_token=token)
-        name = "星海蓝图测试一号"
-        uid = api.setup_admin("sample", name, secrets.token_urlsafe())["user"]["id"]
+        uid = api.setup_admin("sample", SAMPLE_NAME, secrets.token_urlsafe())["user"]["id"]
         api.post("/api/account/profile", {"bilibili_uid": BILI_UID})
         store = server.app.store
         store.set_sponsor(uid, True)
         for index, title in enumerate(("钛合金生产线", "引力矩阵生产线", "太阳帆生产线")):
             store.insert_blueprint({"fingerprint": f"{index:064x}", "title": title,
-                                    "author_id": uid, "uploader_id": uid, "author_name": name,
+                                    "author_id": uid, "uploader_id": uid, "author_name": SAMPLE_NAME,
                                     "price": 0, "buildings": 120 + index, "category": "生产线"})
         window = MainWindow(api, server.app, data)
         try:

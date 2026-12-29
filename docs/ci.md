@@ -12,7 +12,7 @@
 
 三个环境都会编译 Python 源码、创建离屏 Qt 应用、运行全量测试，再将 `QT_SCALE_FACTOR` 设为 `1.5` 重跑 `test_*_ui.py`。先验证 Qt 能启动，防止缺少依赖时整组界面测试被跳过。[Qt 6.5.3 的 Python 包](https://pypi.org/project/PySide6-Essentials/6.5.3/) 要求 Python 低于 3.12。
 
-Windows 在运行器临时目录用 [DSP蓝图库.spec](../DSP蓝图库.spec) 打包，检查 EXE 使用临时库启动和正常退出，再用 [windows_smoke.py](../tools/windows_smoke.py) 在原生 Qt 窗口点击验证。该步骤会用样例账号检查浏览器网址和资源管理器打开的目录。若没有简体中文字体，工作流校验 [Noto Sans CJK SC](https://github.com/notofonts/noto-cjk/blob/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf) 的 SHA-256 后只在当前会话加载。
+Windows 还会用原生 Qt 平台重跑[各链接入口测试](../tests/test_link_navigation_ui.py)，检查点击后的用户、蓝图、标签页与地址。随后在运行器临时目录用 [DSP蓝图库.spec](../DSP蓝图库.spec) 打包，检查 EXE 使用临时库启动和正常退出，再用 [windows_smoke.py](../tools/windows_smoke.py) 在原生 Qt 窗口点击验证。该步骤会用样例账号检查浏览器网址和资源管理器打开的目录。若没有简体中文字体，工作流校验 [Noto Sans CJK SC](https://github.com/notofonts/noto-cjk/blob/f8d157532fbfaeda587e826d4cd5b21a49186f7c/Sans/OTF/SimplifiedChinese/NotoSansCJKsc-Regular.otf) 的 SHA-256 后只在当前会话加载。
 
 ## 取得测试版
 

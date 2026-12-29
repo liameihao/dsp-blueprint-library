@@ -105,6 +105,11 @@ jobs:
           QT_SCALE_FACTOR: '1.5'
         run: python -B -m unittest discover -s tests -p "test_*_ui.py" -v
 
+      - name: 使用 Windows 原生 Qt 平台复测各链接入口
+        if: runner.os == 'Windows'
+        env:
+          QT_QPA_PLATFORM: windows
+        run: python -B -m unittest -v tests.test_link_navigation_ui
       - name: 安装 Windows 打包工具
         if: runner.os == 'Windows'
         run: >-
