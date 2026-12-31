@@ -1,5 +1,6 @@
 """从固定版源码启动原生 Windows 客户端，连接独立的回环服务并订阅真实测试样例。"""
 
+from contextlib import closing
 import secrets
 import shutil
 import sys
@@ -129,23 +130,23 @@ def exercise(service: Path, fixture: Path, output: Path) -> list[str]:
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        api = ApiClient(f"http://127.0.0.1:{server.server_port}", remote=True)
-        backend = SimpleNamespace(local_enabled=False, remote=True, stop=api.close)
-        window = MainWindow(api, backend, remote_data_dir(client, api.base))
-        try:
-            _browse(window, password, uid, bid, output)
-            with store.conn() as db:
-                _require(not db.execute("SELECT 1 FROM sessions LIMIT 1").fetchone(), "退出后服务端仍有会话")
-            _require(store.is_subscribed(uid, bid) and store.get_user(uid)["points"] == points,
-                     "订阅未持久化或免费样例扣分")
-        finally:
-            window.close()
-            _require(QThreadPool.globalInstance().waitForDone(10000), "后台请求尚未结束")
-            api.close()
-            window.deleteLater()
-            app.sendPostedEvents(None, QEvent.DeferredDelete)
-            app.processEvents()
-            del window
+        with closing(ApiClient(f"http://127.0.0.1:{server.server_port}", remote=True)) as api:
+            backend = SimpleNamespace(local_enabled=False, remote=True, stop=api.close)
+            window = MainWindow(api, backend, remote_data_dir(client, api.base))
+            try:
+                _browse(window, password, uid, bid, output)
+                with store.conn() as db:
+                    _require(not db.execute("SELECT 1 FROM sessions LIMIT 1").fetchone(), "退出后服务端仍有会话")
+                _require(store.is_subscribed(uid, bid) and store.get_user(uid)["points"] == points,
+                         "订阅未持久化或免费样例扣分")
+            finally:
+                window.close()
+                drained = QThreadPool.globalInstance().waitForDone(10000)
+                window.deleteLater()
+                app.sendPostedEvents(None, QEvent.DeferredDelete)
+                app.processEvents()
+                del window
+        _require(drained, "后台请求尚未结束")
     finally:
         server.shutdown()
         thread.join()

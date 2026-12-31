@@ -25,7 +25,7 @@ if ($LASTEXITCODE -ne 0) { throw '缺少 PR #1 源码树' }
 ```powershell
 # 仅在自行重建时执行
 $Package = Read-Host '输入尚不存在的 ZIP 文件完整路径'
-python -B tools/pr1_bundle.py build "$Package"
+python -X utf8 -B tools/pr1_bundle.py build "$Package"
 if ($LASTEXITCODE -ne 0) { throw '打包失败' }
 ```
 
@@ -38,7 +38,7 @@ if ((Get-FileHash -LiteralPath $Package -Algorithm SHA256 -ErrorAction Stop).Has
     throw '包摘要不符'
 }
 $Stage = Read-Host '输入尚不存在的解包目录完整路径'
-python -B tools/pr1_bundle.py extract "$Package" "$Stage"
+python -X utf8 -B tools/pr1_bundle.py extract "$Package" "$Stage"
 if ($LASTEXITCODE -ne 0) { throw '源码核对或解包失败' }
 ```
 
@@ -57,7 +57,7 @@ Set-Location -LiteralPath $Service -ErrorAction Stop
 $Library = Read-Host '输入专用测试库的新目录完整路径'
 if (Test-Path -LiteralPath $Library) { throw '首次初始化必须使用新目录' }
 New-Item -ItemType Directory -Path $Library -ErrorAction Stop | Out-Null
-python -B -m dspm.cli init-admin --data-dir "$Library"
+python -X utf8 -B -m dspm.cli init-admin --data-dir "$Library"
 if ($LASTEXITCODE -ne 0) { throw '初始化失败，先检查新库状态' }
 ```
 
@@ -66,7 +66,7 @@ if ($LASTEXITCODE -ne 0) { throw '初始化失败，先检查新库状态' }
 ```powershell
 $Port = [int](Read-Host '输入已批准的未占用回环端口')
 if ($Port -lt 1 -or $Port -gt 65535) { throw '端口无效' }
-python -B -m dspm.cli serve --remote --data-dir "$Library" --port $Port
+python -X utf8 -B -m dspm.cli serve --remote --data-dir "$Library" --port $Port
 ```
 
 ## 4. 限制访问并准备测试账号
@@ -114,13 +114,13 @@ $Library = Read-Host '输入刚停写的测试库完整路径'
 $Snapshot = Read-Host '输入新的私有备份 ZIP 完整路径'
 $Restored = Read-Host '输入尚不存在的恢复目录完整路径'
 if ((Test-Path -LiteralPath $Snapshot) -or (Test-Path -LiteralPath $Restored)) { throw '请改用新路径' }
-python -B -c "import sys; from dspm.backup import create_backup; print(create_backup(*sys.argv[1:]))" "$Library" "$Snapshot"
+python -X utf8 -B -c "import sys; from dspm.backup import create_backup; print(create_backup(*sys.argv[1:]))" "$Library" "$Snapshot"
 if ($LASTEXITCODE -ne 0) { throw '备份失败，保留停写现场' }
 Get-FileHash -LiteralPath $Snapshot -Algorithm SHA256
-python -B -c "import sys; from dspm.backup import restore_backup; print(restore_backup(*sys.argv[1:]))" "$Snapshot" "$Restored"
+python -X utf8 -B -c "import sys; from dspm.backup import restore_backup; print(restore_backup(*sys.argv[1:]))" "$Snapshot" "$Restored"
 if ($LASTEXITCODE -ne 0) { throw '恢复失败，不得切换目录' }
 ```
 
-3. 比对两次输出的蓝图数、文件数和字节数。用受限服务账号从恢复副本启动同版服务，先仅允许维护者复测。确认需要重新登录、原件一致、已订阅状态保留。回退至先前检查点时使用对应的已核验备份，事先确认会丢失检查点后的改动。保留失败现场，切勿覆盖原库。
+3. 比对两次输出的蓝图数、文件数和字节数。按第 3 节为受限服务账号单独授予恢复目录及其子项的读写权限，保持程序目录只读，不开放备份目录。确认该账号可读写恢复库和 uploads 后，用它从恢复副本启动同版服务，先仅允许维护者复测。确认需要重新登录、原件一致、已订阅状态保留。回退至先前检查点时使用对应的已核验备份，事先确认会丢失检查点后的改动。保留失败现场，切勿覆盖原库。
 4. 任一验收失败时先关闭测试入口。首次试部署没有可用旧版时直接撤场。有已批准的旧配置时，恢复这次变更涉及的专用配置和规则，核对原有业务未变。未经维护者确认不要重新对外开放。
 5. 测试结束后停掉本次进程，撤销专用访问许可和临时凭据，确认外部入口已不可用。按维护者批准的保留期限处理隔离测试库、恢复副本、备份和客户端工作目录。此固定版不会自动销毁灰测账号。
