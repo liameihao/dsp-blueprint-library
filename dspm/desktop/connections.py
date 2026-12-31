@@ -7,7 +7,7 @@ from PySide6.QtWidgets import QFrame, QHBoxLayout, QLabel, QScrollArea, QVBoxLay
 
 from ..permissions import level_of
 from .navigation import restore_after_layout
-from .tasks import LatestRequest, run_operation
+from .tasks import LatestRequest
 from .widgets import (ElidedLabel, button, lbl, link_button, make_avatar_pixmap, set_scroll_content,
                       sponsor_name_html)
 
@@ -74,6 +74,8 @@ class ConnectionsPage(QWidget):
         self.request.start(lambda: api.get(path))
 
     def _toggle_visibility(self):
+        from .tasks import run_operation
+
         if self.kind != "following" or level_of(self.w.user) == 6 or not self.visibility.isVisible():
             return
         api = self.w.api
