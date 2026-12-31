@@ -161,7 +161,7 @@ jobs:
             ${{ runner.temp }}/windows-evidence/pr1-server.zip
           retention-days: 7
           if-no-files-found: error
-      - name: 检查三个包的资源及数据隔离，仅压缩两份 Beta
+      - name: 核对整合版的运行数据隔离，压缩标准版和两份 Beta
         shell: python
         run: |
           import os
@@ -200,17 +200,24 @@ jobs:
               return files
 
           dist = temp / "dsp-dist"
-          check(dist / "DSP蓝图库")
-          for edition, label in (("user", "用户端"), ("admin", "管理员端")):
-              app = dist / f"DSP蓝图库-Beta-{label}"
+          for edition, label in (("standard", ""), ("user", "用户端"), ("admin", "管理员端")):
+              app = dist / (f"DSP蓝图库-Beta-{label}" if label else "DSP蓝图库")
               files = check(app)
-              archive = temp / f"DSP-Blueprint-beta-{edition}-win-x64-{run}.zip"
+              name = f"beta-{edition}" if label else "standard"
+              archive = temp / f"DSP-Blueprint-{name}-win-x64-{run}.zip"
               with ZipFile(archive, "x", ZIP_DEFLATED) as out:
                   for path in files:
                       out.write(path, path.relative_to(app.parent))
               with ZipFile(archive) as bundle:
                   if bundle.testzip() is not None:
                       raise SystemExit(f"{app.name} 测试包校验失败")
+      - name: 提供 Windows 整合标准版 ZIP
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ runner.temp }}/DSP-Blueprint-standard-win-x64-${{ github.run_id }}-${{ github.run_attempt }}.zip
+          archive: false
+          retention-days: 7
+          if-no-files-found: error
       - name: 提供 Windows Beta 用户端 ZIP
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

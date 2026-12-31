@@ -470,6 +470,8 @@ def exercise(window, uid, people, output, shell_links, checks):
 
     author, reporter = people["following"].values()
     judge = next(iter(people["followers"].values()))
+    store.update_user(reporter, avatar="default:7")
+    store.update_user(judge, avatar="default:8")
     bid = store.insert_blueprint({"fingerprint": f"{20:064x}", "title": "引力矩阵 · 每分钟 1200",
                                   "author_id": author, "uploader_id": author,
                                   "author_name": store.get_user(author)["display_name"]})
@@ -491,10 +493,25 @@ def exercise(window, uid, people, output, shell_links, checks):
     checks.append("07-rules")
     bar = court.scroll.verticalScrollBar()
     bar.setValue(bar.maximum())
+    def verify_speaker_avatar(key, code):
+        from PySide6.QtGui import QIcon
+        from dspm.desktop.widgets import make_avatar_pixmap
+
+        tile = court.scroll.widget().findChild(QPushButton, "discussionAvatar_" + key)
+        require(tile and tile.isVisible(), "Speaker is missing")
+        expected = QIcon(make_avatar_pixmap({"avatar": code}, 40)).pixmap(40, 40).toImage()
+        deadline = time.monotonic() + 10
+        while tile.icon().pixmap(40, 40).toImage() != expected:
+            require(time.monotonic() < deadline, "Wrong speaker avatar: " + key)
+            QTest.qWait(20)
+        checks.append("discussion-" + code)
+
+    verify_speaker_avatar(f"comment_{comment['id']}", "default:7")
     snapshot("07-discussion")
     click("投票理由")
     require(any(x.isVisible() and "复测后确认" in x.text() for x in court.scroll.widget().findChildren(QLabel)),
             "Vote reasons did not open")
+    verify_speaker_avatar(f"vote_{judge}", "default:8")
     snapshot("07-votes")
 
     def visit_speaker(kind, target, user, part):
