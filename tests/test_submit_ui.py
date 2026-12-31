@@ -90,6 +90,8 @@ class SubmitPageTest(unittest.TestCase):
         self.assertEqual(upload.args[1]["category_path"], "星环/多层")
 
     def test_legacy_or_retired_draft_category_requires_explicit_reselection(self):
+        # 服务端成功返回当前目录，才能判断某个自定义分类已经下架。
+        self.window.api.get.return_value["categories"] = ["工厂", "机甲"]
         self.page.refresh()
         self.field(QLineEdit, "标题").setText("仍在编辑")
         self.assertTrue(self.page.flush_draft())
