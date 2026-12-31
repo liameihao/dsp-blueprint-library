@@ -514,6 +514,9 @@ class MainWindow(QMainWindow):
             self._profile(point.identity, point)
         elif point.key == "connections":
             self._connections(point.connection_kind, point)
+        elif point.key == "arbitration":
+            self._activate("arbitration", self.arbitration_page, "arbitration")
+            self.arbitration_page.resume(point)
         elif point.key == "settings":
             self._activate("settings", self.settings_page, "settings")
             self.settings_page.resume(point)
@@ -3891,6 +3894,10 @@ class ArbitrationPage(QWidget):
         head.addWidget(lbl("裁决庭", "h1"))
         self.count = lbl("", "muted")
         head.addWidget(self.count)
+        self.blocklist = button("我的黑名单", "ghost", self._manage_blocks, "管理在裁决庭中屏蔽的发言人")
+        self.blocklist.setObjectName("discussionBlocklist")
+        self.blocklist.hide()
+        head.addWidget(self.blocklist)
         head.addStretch(1)
         head.addWidget(button("评审规则", on_click=self._rules, tip="查看发言规范、投票和结案规则"))
         head.addWidget(button("刷新", "ghost", self.refresh))
@@ -3926,7 +3933,24 @@ class ArbitrationPage(QWidget):
             "到期时不足 11 人投票则流局。管理员可提前结案，无人投票则流局。其余情况比较双方加权票数，平票则流局。\n\n"
             "讨论和投票理由公开展示，讨论不计票。结案后仅供查阅。")
 
+    def _manage_blocks(self) -> None:
+        from .discussion import manage_blocklist
+
+        if permissions.level_of(self.w.user) != 6:
+            manage_blocklist(self.w, self.refresh)
+
+    def resume(self, point) -> None:
+        # 只保留案件定位信息。返回时重读名单，防止展示已删除或已屏蔽的内容。
+        if (self.w.user or {}).get("id") == self._account:
+            self._target = point.identity
+            with QSignalBlocker(self.filter):
+                self.filter.setCurrentIndex(point.tab)
+        self.refresh()
+        if self.case_id and self.case_id == point.identity and self.case_id in self.cases:
+            restore_after_layout(self, point, self.scroll.widget())
+
     def reset_account(self) -> None:
+        self.blocklist.hide()
         self._drafts.clear()
         self._account = self._target = self.case_id = None
         self.cases.clear()
@@ -3950,6 +3974,7 @@ class ArbitrationPage(QWidget):
             self.reset_account()
             self._account = uid
             self._target = target
+        self.blocklist.setVisible(permissions.level_of(self.w.user) != 6)
         if _remote_origin(self.w) and not self.w.user:
             self.reset_account()
             for control in (self.filter, self.selector, self.prev, self.next):
@@ -3994,6 +4019,11 @@ class ArbitrationPage(QWidget):
                 index = 0
             self.selector.setCurrentIndex(index)
         if target is not None and index < 0:
+            if mode and target in self.cases:
+                # 查阅主页期间案件可能结案。优先返回同一案件。
+                self._target = target
+                self.filter.setCurrentIndex(0)
+                return
             self.case_id = None
             self.prev.setEnabled(False)
             self.next.setEnabled(False)
@@ -4017,9 +4047,10 @@ class ArbitrationPage(QWidget):
         pos = self.scroll.verticalScrollBar().value() if selected == self.case_id else 0
         self.case_id = selected
         case = self.cases[selected]
-        if case.get("status") != "voting":
-            self._drafts.pop(selected, None)
         draft = self._drafts.setdefault(selected, {})
+        if case.get("status") != "voting":
+            for key in ("text", "reason", "request_id"):
+                draft.pop(key, None)
         panel = CasePanel(self.w, case, draft, self._save_bp, self._changed)
         set_scroll_content(self.scroll, panel)
         self.scroll.verticalScrollBar().setValue(pos)
@@ -4676,7 +4707,7 @@ class AdminPage(QWidget):
         self.tabs = tabs = QTabWidget()
         tabs.addTab(self._users_tab(users), f"用户 ({len(users)})")
         self.bp_tab_index = tabs.addTab(self._blueprints_tab(), "蓝图")
-        tabs.addTab(self._reports_tab(reports), f"举报与反馈 ({len(reports)})")
+        tabs.addTab(self._reports_tab(reports), "举报与反馈")
         tabs.addTab(self._invites_tab(invites), f"上传邀请码 ({len(invites)})")
         tabs.currentChanged.connect(self._remember_tab)
         tabs.setCurrentIndex(max(0, min(self.tab_index, tabs.count() - 1)))
@@ -5250,10 +5281,17 @@ class AdminPage(QWidget):
         w = QWidget()
         v = QVBoxLayout(w)
         v.setContentsMargins(4, 10, 4, 4)
+        heading = QHBoxLayout()
+        heading.addWidget(lbl(f"蓝图举报与反馈 ({len(reports)})", "h2"))
+        heading.addStretch()
+        discussion = button("讨论举报", "ghost", self._discussion_reports)
+        discussion.setObjectName("adminDiscussionReports")
+        heading.addWidget(discussion)
+        v.addLayout(heading)
         v.addWidget(lbl("风纪委员（3 级）的举报排最上面，标成「最高级举报」；普通用户（5 级）的举报排后面。",
                         "muted", wrap=True))
         if not reports:
-            v.addWidget(lbl("没有待处理的举报。", "muted"))
+            v.addWidget(lbl("没有待处理的蓝图举报。", "muted"))
             v.addStretch(1)
             return w
         table = QTableWidget(len(reports), 7)
@@ -5284,6 +5322,17 @@ class AdminPage(QWidget):
         row.addStretch(1)
         v.addLayout(row)
         return w
+
+    def _discussion_reports(self) -> None:
+        from .discussion_reports import DiscussionReports
+
+        dialog = DiscussionReports(self.w.api, self.w.user["id"], self)
+        dialog.exec()
+        changed = dialog.changed
+        dialog.deleteLater()
+        main = getattr(self.w, "main", None)
+        if changed and main and main.current_key == "arbitration":
+            main.arbitration_page.refresh()
 
     def _close_report(self, table: QTableWidget, status: str) -> None:
         row = table.currentRow()
